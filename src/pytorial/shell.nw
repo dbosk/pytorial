@@ -158,6 +158,26 @@ apart from the outer one.
 Resetting [[PROMPT_COMMAND]] avoids host-specific shell hooks from
 polluting the transcript.
 
+The learner's command history must survive a tutorial.  An interactive
+bash reads [[HISTFILE]], by default [[~/.bash_history]], when it starts,
+and when it ends it writes the file back, cut to [[HISTFILESIZE]] lines.
+We start bash without the learner's [[.bashrc]], where they may have
+said that the history is never cut, so bash's default of 500 lines
+applied: one step was enough to lose every older line.  An empty
+[[HISTFILE]] makes bash read and write no file, and the arrow keys still
+recall the commands of the step.  We set it before [[extra_env]] is laid
+over the environment and after the learner's own is copied: a file the
+learner exported is theirs and would be cut in the same way, while a host
+program that wants a history for its lessons may name a file for it.
+We name no file ourselves, since the workspace of a tutorial can be the
+learner's own project directory.
+
+[[less]] keeps the learner's searches in the same manner, and a step's
+search has no business among them; the value [[-]] of [[LESSHISTFILE]]
+is its documented way to keep none.
+
+<<constants>>=
+NO_HISTORY_FILES = {"HISTFILE": "", "LESSHISTFILE": "-"}
 <<functions>>=
 def build_shell_environment(
     extra_env: dict[str, str] | None = None,
@@ -166,7 +186,7 @@ def build_shell_environment(
 ) -> dict[str, str]:
     """Return the environment used for tutorial shell sessions."""
 
-    env = dict(os.environ)
+    env = {**os.environ, **NO_HISTORY_FILES}
     if extra_env:
         env.update(extra_env)
     env["PS1"] = f"{prompt_name} $ "
@@ -176,6 +196,12 @@ def build_shell_environment(
 @
 
 <<test functions>>=
+def test_a_host_may_name_a_history_file_for_its_lessons():
+    env = build_shell_environment({"HISTFILE": "/lessons/history"})
+
+    assert env["HISTFILE"] == "/lessons/history"
+
+
 def test_build_shell_environment_sets_prompt():
     env = build_shell_environment(
         {"EXTRA": "yes"},
@@ -1010,8 +1036,56 @@ def test_run_scripted_shell_uses_named_prompt(tmp_path):
     )
 
     assert "shell-basics $ " in result.transcript
+@
+
+A step must leave the learner's histories byte for byte as they were,
+whether they use bash's default file or export one of their own, and
+leave nothing in the workspace either.  We run the real programs in a
+home directory made for the test.
+
+<<test functions>>=
+@pytest.mark.parametrize("exported", [None, "my_history"])
+def test_a_shell_leaves_the_learners_history_alone(
+    tmp_path, monkeypatch, exported
+):
+    home, workspace = tmp_path / "home", tmp_path / "workspace"
+    home.mkdir()
+    workspace.mkdir()
+    old = "".join(f"old command {n}\n" for n in range(2000))
+    history = home / (exported or ".bash_history")
+    history.write_text(old)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("HISTFILE", raising=False)
+    if exported:
+        monkeypatch.setenv("HISTFILE", str(history))
+
+    result = run_scripted_shell("echo hello\nhistory", workspace=workspace)
+
+    assert "1  echo hello" in result.transcript
+    assert history.read_text() == old
+    assert [path.name for path in home.iterdir()] == [history.name]
+    assert list(workspace.iterdir()) == []
 
 
+@pytest.mark.skipif(shutil.which("less") is None, reason="needs less")
+def test_a_search_in_less_stays_out_of_the_learners_history(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PAGER", "less")
+    for name in ("LESSHISTFILE", "XDG_STATE_HOME", "XDG_DATA_HOME", "LESS"):
+        monkeypatch.delenv(name, raising=False)
+    (tmp_path / "text").write_text("a line\n" * 200 + "needle\n")
+
+    run_scripted_shell("less +/needle text\nq", workspace=tmp_path)
+
+    assert not (tmp_path / ".lesshst").exists()
+    assert not (tmp_path / ".local").exists()
+@
+
+The remaining checks concern the terminal and the [[pre_command]].
+
+<<test functions>>=
 def test_run_scripted_shell_avoids_job_control_warnings(tmp_path):
     result = run_scripted_shell(
         "pwd",
