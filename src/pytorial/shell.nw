@@ -7,7 +7,9 @@ files, and inspect the workspace as they would in ordinary terminal use.
 
 We therefore use a PTY-backed bash shell.  The PTY gives us two things a
 plain subprocess does not: an interactive shell prompt and a transcript
-that reflects what actually appeared in the terminal.
+that reflects what actually appeared in the terminal.  The interactive
+shell also records the terminal's width beside the transcript, since
+only with it can a line that wrapped at the margin be read as typed.
 
 This chapter has two closely related stories.  First we cover editor
 sessions, which are the simpler terminal case: they still need the user's
@@ -31,6 +33,11 @@ byte-for-byte transcript capture become the central concerns.
 <<test [[shell.py]]>>=
 """Tests for shell session helpers."""
 
+import copy
+import pickle
+from dataclasses import asdict
+from dataclasses import astuple
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -72,27 +79,107 @@ import tempfile
 from contextlib import contextmanager
 from contextlib import nullcontext
 from dataclasses import dataclass
+from dataclasses import replace
 from datetime import datetime
 from datetime import timezone
 from pathlib import Path
+from typing import Callable
 @
 
 
 \section{Capturing the result of one shell session}
 
-The runner only needs four facts from a completed session: when it
+The runner needs four facts from a completed session: when it
 started, when it ended, the shell's exit status, and the captured
-transcript.
+transcript.  An interactive session adds a fifth, the width of the
+learner's terminal and where in the transcript it changed
+(\cref{shell-recorded-columns}), because the transcript alone cannot
+say where the terminal wrapped a long line.
+
+That fifth fact describes one particular transcript, character offsets
+included, so it must not outlive it.  A host may wrap the shell runner
+and hand back [[dataclasses.replace(result, transcript=...)]] with a
+transcript it has changed; the old offsets would then point at the
+wrong places, and the host may have rewritten the very moves that the
+rows follow (scholar's mend turns a move up a row into a move back
+along the line, for a reading without rows).  A changed transcript
+must therefore arrive without widths, and be read as it was before
+widths were recorded.
+
+So the widths are not a field of the dataclass but an attribute of
+the object, with an empty class attribute as its default.  A field
+would change what the class is to its users: two results with the same
+four facts would no longer be equal, and [[ShellResult(**asdict(r))]]
+and [[ShellResult(*astuple(r))]], which build a result again from its
+fields, would fail on a field that the constructor does not take.
+As an attribute, the widths are outside everything that the dataclass
+builds from its fields: equality, hashing, [[asdict]], [[astuple]],
+the constructor and [[replace]], which builds the new object from the
+fields and so leaves the widths out.  Copying and pickling keep them,
+since they copy the object's attributes; a result pickled by an older
+version has none, and reads the empty default.  [[with_window_columns]]
+attaches them to a copy.
 
 <<classes>>=
 @dataclass(frozen=True)
 class ShellResult:
-    """Captured result of one shell session."""
+    """Captured result of one shell session.
+
+    The attribute `window_columns` holds `(offset, columns)` pairs: from
+    that character of `transcript` on, the terminal had that many
+    columns, 0 if it is not known.  It is empty when the width is
+    unknown.  It is not a field: `dataclasses.replace`, `asdict` and
+    the constructor leave it out, and equality ignores it; see
+    `with_window_columns`.
+    """
 
     started_at: str
     ended_at: str
     exit_status: int
     transcript: str
+
+    window_columns = ()
+@
+
+A width is a number of columns, at least one.  Anything else that a
+host passes, such as the 0 of an unsized terminal (which
+[[window_columns]] below reads as no width too), is noted as 0, no
+width, so that the reading of the transcript goes on without one from
+that offset
+(\cref{run-terminal-rows}).
+
+<<functions>>=
+def with_window_columns(
+    result: ShellResult,
+    window_columns: tuple[tuple[int, int], ...],
+) -> ShellResult:
+    """Return a copy of `result` whose transcript was shown at these widths.
+
+    `window_columns` is a sequence of `(offset, columns)` pairs, as in
+    `ShellResult.window_columns`; a number of columns that is not a
+    whole number of at least one is noted as 0, no width.
+    """
+
+    copy = replace(result)
+    object.__setattr__(
+        copy,
+        "window_columns",
+        tuple(
+            (offset, columns if is_window_width(columns) else 0)
+            for offset, columns in window_columns
+        ),
+    )
+    return copy
+
+
+def is_window_width(columns: object) -> bool:
+    """Return whether `columns` is a number of columns, at least one."""
+
+    return (
+        isinstance(columns, int)
+        and not isinstance(columns, bool)
+        and columns >= 1
+    )
 @
 
 <<classes>>=
@@ -119,6 +206,51 @@ def test_shell_result_stores_transcript_text():
     )
 
     assert "pwd" in result.transcript
+    assert result.window_columns == ()
+
+
+def test_widths_describe_one_transcript_and_no_replacement():
+    recorded = with_window_columns(
+        ShellResult("start", "end", 0, "pwd\r\n"),
+        [(0, 80), (3, 40)],
+    )
+    changed = replace(recorded, transcript="ls\r\n")
+    same = replace(recorded, exit_status=1)
+
+    assert recorded.window_columns == ((0, 80), (3, 40))
+    assert recorded.transcript == "pwd\r\n"
+    assert changed.window_columns == ()
+    assert same.window_columns == ()
+    with pytest.raises(TypeError):
+        ShellResult("start", "end", 0, "pwd", window_columns=((0, 80),))
+
+
+def test_widths_leave_the_four_facts_as_they_were():
+    plain = ShellResult("start", "end", 0, "pwd\r\n")
+    recorded = with_window_columns(plain, [(0, 80)])
+
+    assert recorded == plain
+    assert hash(recorded) == hash(plain)
+    assert ShellResult(**asdict(recorded)) == plain
+    assert ShellResult(*astuple(recorded)).window_columns == ()
+    for kept in [
+        copy.copy(recorded),
+        copy.deepcopy(recorded),
+        pickle.loads(pickle.dumps(recorded)),
+    ]:
+        assert kept.window_columns == ((0, 80),)
+    assert pickle.loads(pickle.dumps(plain)).window_columns == ()
+
+
+def test_a_width_that_is_no_number_of_columns_is_recorded_as_none():
+    result = with_window_columns(
+        ShellResult("start", "end", 0, "pwd"),
+        [(0, 80), (1, 0), (2, -3), (3, "40"), (4, True), (5, 2.5)],
+    )
+
+    assert result.window_columns == (
+        (0, 80), (1, 0), (2, 0), (3, 0), (4, 0), (5, 0)
+    )
 
 
 def test_editor_result_stores_edited_text():
@@ -149,6 +281,7 @@ def utc_now() -> str:
 
 
 \section{Preparing the shell environment}
+\label{shell-environment}
 
 We keep the prompt explicit so the transcript reads like a shell session
 when shown in the review command.  Nested tutorials should also expose
@@ -723,24 +856,60 @@ tutorial from another thread gets the initial size and no live resizing,
 which is better than refusing to run.  The relay loop needs no change:
 Python retries an interrupted [[select]] once the handler has returned.
 
+Whoever reads the transcript later needs the sizes too
+(\cref{shell-recorded-columns}), so each copy, the first included, is
+also reported to an optional [[on_columns]] callback with the number of
+columns the PTY now has.
+
 <<functions>>=
 @contextmanager
-def following_window_size(source_fd: int, target_fd: int):
-    """Keep ``target_fd``'s window size equal to ``source_fd``'s."""
+def following_window_size(
+    source_fd: int,
+    target_fd: int,
+    on_columns: Callable[[int], None] | None = None,
+):
+    """Keep ``target_fd``'s window size equal to ``source_fd``'s.
+
+    After every copy, ``on_columns`` (if given) gets the columns copied.
+    """
+
+    def follow():
+        if copy_window_size(source_fd, target_fd) and on_columns:
+            columns = window_columns(target_fd)
+            if columns:
+                on_columns(columns)
 
     def on_resize(signum, frame):
-        copy_window_size(source_fd, target_fd)
+        follow()
 
     try:
         previous = signal.signal(signal.SIGWINCH, on_resize)
     except ValueError:
         previous = None
     try:
-        copy_window_size(source_fd, target_fd)
+        follow()
         yield
     finally:
         if previous is not None:
             signal.signal(signal.SIGWINCH, previous)
+@
+
+The columns are read back from the PTY rather than taken from the
+bytes that were copied, which keeps the unpacking of the window size in
+one small function.  A size of zero columns is the unsized default, not
+a width, so it reads as [[None]] like a descriptor that is no terminal.
+
+<<functions>>=
+def window_columns(fd: int) -> int | None:
+    """Return the columns of ``fd``'s terminal, or None if it has none."""
+
+    <<import the POSIX terminal modules>>
+    try:
+        size = fcntl.ioctl(fd, termios.TIOCGWINSZ, EMPTY_WINDOW_SIZE)
+    except OSError:
+        return None
+    columns = struct.unpack("HHHH", size)[1]
+    return columns or None
 @
 
 <<test functions>>=
@@ -750,14 +919,28 @@ def test_following_window_size_tracks_resizes_and_restores_the_handler(
     terminal, pty_master = terminal_and_pty
     set_window_size(terminal, 24, 80)
     before = signal.getsignal(signal.SIGWINCH)
+    reported = []
 
-    with following_window_size(terminal, pty_master):
+    with following_window_size(terminal, pty_master, reported.append):
         assert window_size(pty_master) == (24, 80)
         set_window_size(terminal, 50, 132)
         os.kill(os.getpid(), signal.SIGWINCH)
         assert window_size(pty_master) == (50, 132)
 
     assert signal.getsignal(signal.SIGWINCH) == before
+    assert reported == [80, 132]
+
+
+def test_window_columns_reads_a_terminal_and_nothing_else(
+    terminal_and_pty, tmp_path
+):
+    terminal, pty_master = terminal_and_pty
+    set_window_size(terminal, 24, 57)
+
+    assert window_columns(terminal) == 57
+    assert window_columns(pty_master) is None
+    with open(tmp_path / "plain-file", "w") as source:
+        assert window_columns(source.fileno()) is None
 @
 
 
@@ -1203,16 +1386,26 @@ The relay loop must also notice when the PTY itself has closed.  Relying on
 an empty [[select()]] result is not enough because a closed PTY often stays
 readable at EOF.
 
+The caller may pass the buffer that the transcript grows in.  The
+interactive shell does, so that it can note how long the transcript was
+when the terminal changed its width (\cref{shell-recorded-columns}).
+
 <<functions>>=
 def relay_interactive_shell(
     master_fd: int,
     process: subprocess.Popen,
     stdin_fd: int,
     stdout_fd: int,
+    transcript: bytearray | None = None,
 ) -> str:
-    """Relay data between the user's terminal and a PTY-backed shell."""
+    """Relay data between the user's terminal and a PTY-backed shell.
 
-    transcript = bytearray()
+    The output is collected in ``transcript`` (a new buffer if None) and
+    returned decoded.
+    """
+
+    if transcript is None:
+        transcript = bytearray()
     master_open = True
     while True:
         readable, _, _ = select.select(
@@ -1340,27 +1533,228 @@ While the relay runs, the PTY follows the size of the learner's terminal
 the terminal that programs draw on.
 
 <<relay the interactive session in raw mode>>=
+<<start the record of the terminal's columns>>
 try:
     tty.setraw(stdin_fd)
-    with following_window_size(stdout_fd, master_fd):
+    with following_window_size(stdout_fd, master_fd, note_columns):
         transcript = relay_interactive_shell(
             master_fd,
             process,
             stdin_fd,
             stdout_fd,
+            transcript=recorded,
         )
 finally:
     termios.tcsetattr(stdin_fd, termios.TCSADRAIN, original_mode)
 @
 
+\subsection{Recording the width with the transcript}
+\label{shell-recorded-columns}
+
+A transcript is the bytes the terminal received, and the terminal
+lays them out in rows of its own width.  When a typed line reaches the
+right margin, readline writes a space and a carriage return to go on
+in the next row; a progress line that rewrites itself writes the same
+two characters.  Which of the two it was, and so which text the
+learner's command is, can only be told with the width known (the
+reading is in \cref{run-terminal-rows}).  The width is not constant
+either: learners resize their windows while a step runs, and from that
+moment readline wraps at the new margin.
+
+So the record of a visit says, for each change of width, where in the
+transcript it happened: a pair of a character offset and the new
+number of columns, the first at offset~0.  The pairs are kept beside
+the transcript, not written into it, so that [[ShellResult.transcript]]
+stays exactly the bytes the shell wrote; a host that reads or mends it
+sees what it saw before.
+
+[[following_window_size]] reports every copy, and the record notes the
+length of the transcript at that moment.  The note runs in the
+[[SIGWINCH]] handler, between two reads of the relay, so the offset
+falls between two chunks of output: output that the shell wrote before
+the resize but that we read after it is counted at the new width.  That
+is at most one buffer of a few kilobytes, and what comes right after a
+resize is mostly readline's redraw of the line at the new width, which
+is what we want to read at it.  A resize that changes only the rows is
+not noted, since rows do not affect where lines wrap.
+
+<<start the record of the terminal's columns>>=
+recorded = bytearray()
+byte_columns: list[tuple[int, int]] = []
+
+
+def note_columns(columns: int) -> None:
+    if not byte_columns or byte_columns[-1][1] != columns:
+        byte_columns.append((len(recorded), columns))
+@
+
+The offsets are counted in bytes while the transcript is text.  We
+convert each one by decoding the transcript up to it, in the same way
+as the whole transcript is decoded, so that the offset counts the same
+characters.  A resize noted in the middle of a multi-byte character
+(the relay reads in chunks of 4096 bytes) moves by at most that one
+character.
+
 <<restore the terminal and return the result>>=
 os.close(master_fd)
 process.wait()
 ended_at = utc_now()
-return ShellResult(
+result = ShellResult(
     started_at=started_at,
     ended_at=ended_at,
     exit_status=process.returncode,
     transcript=transcript,
 )
+return with_window_columns(
+    result,
+    [
+        (len(recorded[:offset].decode("utf-8", errors="replace")), columns)
+        for offset, columns in byte_columns
+    ],
+)
+@
+
+To see the record work we need what the unit tests above lack: a
+learner at a terminal.  A second PTY stands in for the terminal, and a
+child Python on it runs [[run_interactive_shell]] as a host would, so
+that the real relay, the real [[SIGWINCH]] from the kernel and a real
+bash are involved; the test types into the stand-in a key at a time,
+as a learner does, waiting for the echo of each key.  The helper is
+also how the recordings in \cref{run-typed-visits} were made: that
+chapter keeps the keys of each, types three of them again in every run
+of the tests, and all of them when asked.  The child gets a home
+directory of the test's own, with a history file there, so that
+nothing a learner keeps is touched (\cref{shell-environment} has why
+that matters).
+
+<<test functions>>=
+LEARNER_PROGRAM = """\
+import json, sys
+from pytorial.shell import run_interactive_shell
+result = run_interactive_shell(workspace=sys.argv[1], prompt_name=sys.argv[2])
+with open(sys.argv[3], "w", encoding="utf-8") as out:
+    json.dump([result.transcript, result.window_columns], out)
+"""
+QUIET_AFTER_ECHO = 0.03
+ECHO_TIMEOUT = 2.0
+
+
+def read_until_quiet(master_fd, first_timeout=ECHO_TIMEOUT):
+    """Read what the stand-in terminal shows until it falls quiet."""
+    import select
+
+    output = bytearray()
+    timeout = first_timeout
+    while select.select([master_fd], [], [], timeout)[0]:
+        try:
+            data = os.read(master_fd, 4096)
+        except OSError:
+            break
+        if not data:
+            break
+        output.extend(data)
+        timeout = QUIET_AFTER_ECHO
+    return bytes(output)
+
+
+def typed_visit(tmp_path, keys, *, columns, prompt_name="pytorial"):
+    """Return the transcript and widths of a visit typed on a terminal.
+
+    `keys` holds strings, typed a character at a time, and pairs:
+    `("key", text)` and `("paste", text)` send `text` at once,
+    `("resize", n)` gives the terminal `n` columns.
+    """
+    import json
+    import pty
+    import subprocess
+    import sys
+    import pytorial
+
+    home = tmp_path / "home"
+    workspace = tmp_path / "workspace"
+    home.mkdir(exist_ok=True)
+    workspace.mkdir(exist_ok=True)
+    out = tmp_path / "visit.json"
+    package_root = Path(pytorial.__file__).resolve().parent.parent
+    env = {
+        **os.environ,
+        "HOME": str(home),
+        "HISTFILE": str(home / ".bash_history"),
+        "LESSHISTFILE": "-",
+        "TERM": "xterm-256color",
+        "PYTHONPATH": str(package_root),
+    }
+    master_fd, slave_fd = pty.openpty()
+    set_window_size(slave_fd, 24, columns)
+    process = subprocess.Popen(
+        [sys.executable, "-c", LEARNER_PROGRAM,
+         str(workspace), prompt_name, str(out)],
+        stdin=slave_fd, stdout=slave_fd, stderr=slave_fd,
+        env=env, cwd=workspace, preexec_fn=prepare_child_terminal,
+    )
+    os.close(slave_fd)
+    try:
+        shown = read_until_quiet(master_fd, first_timeout=10)
+        while f"{prompt_name} $ ".encode() not in shown:
+            more = read_until_quiet(master_fd, first_timeout=10)
+            assert more, "the step shell showed no prompt"
+            shown += more
+        for key in [*keys, ("paste", "exit\r")]:
+            if isinstance(key, str):
+                for character in key:
+                    os.write(master_fd, character.encode())
+                    read_until_quiet(master_fd)
+            elif key[0] == "resize":
+                set_window_size(master_fd, 24, key[1])
+                read_until_quiet(master_fd)
+            else:
+                os.write(master_fd, key[1].encode())
+                read_until_quiet(master_fd)
+        while process.poll() is None:
+            read_until_quiet(master_fd, first_timeout=0.2)
+        process.wait(timeout=20)
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+        os.close(master_fd)
+    transcript, window_columns = json.loads(out.read_text(encoding="utf-8"))
+    return transcript, tuple(tuple(pair) for pair in window_columns)
+@
+
+The width at the start must be the first pair, at offset~0, and a
+resize must be noted where it happened: before the characters typed
+after it and after those typed before.  The prompt is long enough, and
+the window narrow enough, that the typed line wraps, but this test only
+checks the record; reading it is the next chapter's.
+
+<<test functions>>=
+def test_the_interactive_shell_records_the_width_and_its_changes(tmp_path):
+    transcript, window_columns = typed_visit(
+        tmp_path,
+        ["echo before", ("resize", 40), "-after\r"],
+        columns=60,
+    )
+
+    assert [columns for _, columns in window_columns] == [60, 40]
+    assert window_columns[0][0] == 0
+    resized_at = window_columns[1][0]
+    assert "echo before" in transcript[:resized_at]
+    assert "-after" in transcript[resized_at:]
+    assert "-after" not in transcript[:resized_at]
+@
+
+The offsets count characters, not bytes.  After characters that take
+several bytes each, an offset counted in bytes would point past the
+place of the resize, into what readline drew after it.
+
+<<test functions>>=
+def test_a_resize_is_noted_at_its_character(tmp_path):
+    wide = "\u65e5\u672c\u8a9e"
+    transcript, window_columns = typed_visit(
+        tmp_path, ["echo " + wide, ("resize", 40), "-after\r"], columns=60
+    )
+
+    resized_at = window_columns[1][0]
+    assert transcript[:resized_at].endswith("echo " + wide)
 @

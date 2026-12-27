@@ -117,6 +117,12 @@ Step body in Markdown.
   that, because they collapse whitespace, line breaks included. A `regex`
   pattern that spans several words should join them with `\s+` rather
   than a literal space.
+- Patterns see a command as bash received it, also when the reader typed
+  it past the terminal's right margin or corrected it there: the shell
+  records the width of the reader's terminal, and every change of it,
+  with the transcript, and the check replays the terminal's rows. A
+  full-screen program such as `less` is read as before. The limits are
+  listed for hosts below.
 - `pre_command`, `check_command`, and `post_command` only run when the
   reader passes `--allow-shell`.
 - Use one YAML string for each shell field. Multi-line shell scripts
@@ -196,6 +202,34 @@ hides, so a learner can finish it whatever else the host mounts.
 Messages that tell the learner what to type next name the command as the
 host mounted it (`myhost tutorial review <id>`), taken from the host's
 own parser, so the host passes nothing extra.
+
+A host may pass its own `shell_runner`. One that wraps
+`pytorial.shell.run_interactive_shell` and returns its `ShellResult` as it
+is keeps the terminal's widths (`ShellResult.window_columns`), so that
+commands typed past the right margin are read as typed. The widths are
+an attribute, not a field of the dataclass: equality, `asdict`,
+`astuple` and the constructor leave them out, and copying and pickling
+keep them. A result changed with `dataclasses.replace`, or built again
+from its fields, carries no widths, since its transcript may no longer
+match them, and is read as transcripts were read before the widths
+were recorded; a host that knows the widths of the text it returns can
+attach them with `pytorial.shell.with_window_columns`.
+
+Even with the widths, some commands are still read otherwise than bash
+received them:
+
+- a command after a program's output that ended without a newline,
+  when bracketed paste is turned off (`bind 'set
+  enable-bracketed-paste off'`): no mark tells where the prompt starts;
+- the output of a program that moves the cursor to absolute positions
+  on the main screen (not on the alternate screen of a full-screen
+  program), which is read in the order it was written; a move to the
+  top left corner, as Ctrl-L and `clear` make, starts a line of its
+  own;
+- a line that readline wrapped at an old margin after the window was
+  made narrower, where the old width is not a multiple of the new one
+  (not seen in the resizes tried);
+- a result without widths, as above.
 
 ## Platform support
 
