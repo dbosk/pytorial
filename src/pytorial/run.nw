@@ -30,6 +30,7 @@ We keep the policy intentionally narrow for v1:
 <<test [[run.py]]>>=
 """Tests for the tutorial runner."""
 
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -39,9 +40,19 @@ from pytorial.run import *
 from pytorial.shell import EditorResult
 from pytorial.shell import ShellResult
 from pytorial.shell import run_scripted_shell
+from pytorial.shell import with_window_columns
 from pytorial.state import StateStore
 
+<<borrowed test fixtures>>
+
 <<test functions>>
+@
+
+The tests of reading a typed command borrow from the shell chapter the
+helper that types into a real bash (\cref{shell-recorded-columns}).
+
+<<borrowed test fixtures>>=
+from test_shell import typed_visit
 @
 
 
@@ -2136,7 +2147,11 @@ def test_perform_step_passes_shell_pre_command_into_shell_runner(tmp_path):
 \section{Reading the saved text from one step result}
 
 Validation only cares about the recorded text, not which backend produced
-it.  A tiny adapter keeps that logic backend-agnostic.
+it.  A tiny adapter keeps that logic backend-agnostic.  A shell result
+that knows the terminal's width gives its transcript with marks of the
+width where it changed (\cref{run-terminal-rows}), so that a command
+typed past the margin is read as typed; one without, as from a host's
+own runner, gives the transcript as it is.
 
 <<functions>>=
 def recorded_text(result: ShellResult | EditorResult) -> str:
@@ -2144,6 +2159,9 @@ def recorded_text(result: ShellResult | EditorResult) -> str:
 
     if isinstance(result, EditorResult):
         return result.text
+    window_columns = getattr(result, "window_columns", ())
+    if window_columns:
+        return mark_window_columns(result.transcript, window_columns)
     return result.transcript
 @
 
@@ -2456,7 +2474,10 @@ introducer and a string terminator, keypad-mode flips such as [[\x1b=]] and
 SS3 sequences such as [[\x1bOC]] in place of the more familiar CSI form.  We
 therefore normalise those details before checking plain string patterns.
 Tutorials that truly need more control can opt into an explicit regular
-expression.
+expression.  One detail needs more than the transcript: a command typed
+past the right margin of the terminal is laid out in rows, and reading
+it needs the terminal's width, which the interactive shell records
+(\cref{run-terminal-rows}).
 
 <<constants>>=
 ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
@@ -2643,78 +2664,691 @@ final byte as content.  Likewise, two-byte ESC pairs such as [[\x1b=]],
 later restoration; their second byte must be consumed alongside the [[\x1b]]
 or it leaks into the matched line.
 
-<<functions>>=
-def apply_line_editing(text: str) -> str:
-    """Return ``text`` after replaying terminal line editing."""
+\subsection{Replaying the terminal's rows}
+\label{run-terminal-rows}
+
+Replaying a transcript as one line per newline, in which a carriage
+return goes back to the start of the line, misreads any command that
+the learner typed past the right margin of the terminal.  When the
+typed line reaches the last column, readline writes a space and a
+carriage return: the space makes the terminal wrap to the next row,
+the return goes back to the first column of that row, and the rest of
+the line is written there.  Read as one line, the rest overwrites the
+start.  On a terminal of 80 columns, with a lesson's prompt of 24
+characters, the command [[echo sessions labels sketching-birds reject
+guided-walk --untag]] was read as \enquote{--untag-with-an-agent \$
+echo sessions labels sketching-birds reject guided-walk} (the first
+recording of \cref{run-typed-visits}), and the step was refused
+although the learner had typed it right.  A pasted line is not
+affected: the terminal itself echoes it and wraps without a return.
+
+We cannot simply drop every space and return, since a program writes
+the same two characters to write a progress line over itself
+(\enquote{50\% } and a return).  Which one it was depends on where the
+cursor stood, and that depends on the width of the terminal, which the
+interactive shell now records with the transcript
+(\cref{shell-recorded-columns}).  With the width known, two readings
+are possible.  The first takes out a space and a return that stand at
+the margin and keeps the rest of the line-based replay; a host
+program, scholar, mends its transcripts in this way.  It recognises
+one thing that readline writes and misses the others: to correct a
+character on an earlier row, readline moves up a row and back down
+with a newline, which in a line-based replay ends the line.  The
+second reading, which we use, replays the rows themselves.  It keeps
+the cursor where the terminal keeps it, row and column, and remembers
+for each row whether the row was filled and continued on the next one
+(a \emph{soft} wrap) or ended by a newline.  Readline's space and
+return then need no rule of their own, and its moves between the rows
+of a long line are read as the terminal follows them.  At the end, the
+rows joined by soft wraps make one line of the text that the checks
+read.
+
+We do not use a terminal emulator package for it.  It would be a new
+dependency of every host for a reading that needs few of its rules,
+and the rules it would lack are the ones below that follow readline's
+view rather than the terminal's (the prompt and the full-screen
+programs).  The replay is a small class.  Without a width it is the
+line-based replay that pytorial has always used, rule for rule, so
+that a transcript without a width, from a host's own shell runner or
+an older saved run, is read exactly as before.
+
+\paragraph{The rules of the rows.}  These hold only once a width is
+known.
+\begin{description}
+\item[A character in the last column] leaves the cursor there, with a
+  wrap \emph{pending}: the next character goes to the start of the next
+  row and makes the wrap soft, while a return or a cursor move cancels
+  it.  This is what readline's space and return rely on, and what makes
+  a line exactly as wide as the terminal stay in one row.
+\item[A newline] moves to the start of the row below.  Only at the
+  last row does it add a row, ended by a hard break; a row that
+  already exists keeps its soft wrap.  So readline's move down, inside
+  a wrapped line, does not cut the line.
+\item[Moves up and down] by CSI [[A]] and [[B]], and up by the reverse
+  index [[\x1bM]] that readline uses where the terminal's description
+  says so (screen's and tmux's), go to the row above or below, the
+  column kept.  Moves along a row (CSI [[C]], [[D]], [[G]]) stop at the
+  margins, as a terminal's do.
+\item[An erase to the end of a row] (CSI [[K]] and [[2K]]) ends the
+  row's soft wrap.  After a line exactly as wide as the terminal,
+  readline goes back up, erases the last character of the line and
+  writes it again, which leaves the cursor at the margin without a
+  wrap (the recording [[exact-80]] shows it).  The output that follows
+  is then written into the next row, which readline's earlier space
+  had wrapped into; without this rule it would be read as part of the
+  command, as [[tmux capture-pane -J]] (which joins wrapped rows) shows
+  for the same bytes.  Where readline erases a row of a longer line
+  while correcting it, it writes the row full again and wraps it with
+  a new space, so the wrap comes back.
+\item[Wide characters] take two cells and wrap as a whole when only
+  one cell is left; [[unicodedata]] tells which characters are wide
+  ([[W]] and [[F]] in the East Asian width) and which combine with the
+  one before and take none.  A tab goes to the next multiple of eight
+  columns, and is kept in the text as a tab where it was written at the
+  end of a row.
+\item[Readline's prompt] starts in the first column of a row of its
+  own.  Readline counts its columns from the start of the prompt
+  whatever the program before it left on the line: after [[printf
+  abc]], whose output ends without a newline, the prompt stands after
+  \enquote{abc} on the terminal, but readline wraps the typed line 80
+  columns after the start of the prompt.  The terminal shows a garbled
+  line then, but bash receives the command whole, and that is what
+  must be read.  So where bash's readline writes [[\x1b[?2004h]],
+  which turns on bracketed paste before every prompt, a row that is not
+  at its first column is ended.
+\item[A full-screen program] such as [[less]] draws on the terminal's
+  alternate screen ([[\x1b[?1049h]], or the older [[?1047h]] and
+  [[?47h]]) and moves the cursor about it with absolute moves that the
+  replay does not follow.  When it leaves, the terminal shows the main
+  screen again, its cursor where it was.  The replay does the same: it
+  draws the alternate screen in rows of its own, and when the program
+  leaves, it keeps them as a block of text before the row where the
+  cursor was, and goes on in the main rows.  What the program showed
+  stays in the text for the checks, as it did before, and the prompt
+  after it is read on a row of its own.
+\item[A change of width] applies from where it was recorded on.  Rows
+  already written keep the wraps they had; readline, told of the
+  change, draws its line again at the new width.
+\end{description}
+
+Some cases are still read wrongly.  A line left open by a program
+before the prompt is not seen when bracketed paste is off, since then
+no mark tells where the prompt starts (the test
+[[test_an_open_line_without_bracketed_paste_is_misread]] records it).
+A program that moves the cursor with absolute positions on the main
+screen, not the alternate one, is read in the order it wrote.  Moves
+up are bounded by the first row of the transcript, not by the top of
+the screen, whose height is not recorded.  And when the window is made
+narrower than the line the learner is typing, bash's readline (5.3)
+draws the line again without the new margin: in the recordings it
+either writes no space and return at all, and the terminal wraps the
+line by itself, or writes them at the old margin (the recording
+[[resize-80]], at 80 columns in a terminal of 40).  The replay follows
+the terminal, so both are read right, the second because 80 is two
+rows of 40; a wrap at an old margin that is not a multiple of the new
+width would be misread, as the terminal shows it garbled, but none
+appeared in the resizes tried: from 80 columns to 40 and to 60, before
+the line passed the margin and after, to 50 before it, and to wider
+windows.  Last, an erase written while the cursor waits at the
+margin erases the character there, as readline expects: before a wide
+character that does not fit, it fills the row with a space and erases
+it again.  tmux keeps the character instead (tried), so a program
+that writes into the last column and then erases to the end of the row
+loses that character in the reading.
+
+\paragraph{The state of the replay.}  The rows hold one cell per
+column.  A wide character fills its second cell with an empty string,
+so that the text of a row is the concatenation of its cells and the
+columns stay countable.  [[joined]] records the soft wraps, one flag
+per row, and [[pending]] the wrap that the next character would make.
+While a full-screen program runs, [[main_screen]] keeps the main rows
+and [[screens]] collects, per row of the main screen, the texts of the
+alternate screens shown before it.
+
+<<classes>>=
+class TerminalRows:
+    """The rows of text that a terminal shows after replaying output.
+
+    Without `columns`, every newline starts a row and a row never
+    wraps.  With `columns`, a row that fills up continues on the next.
+    """
+
+    def __init__(self, columns: int | None = None) -> None:
+        <<import the Unicode database>>
+        self.unicode = unicodedata
+        self.columns = columns
+        self.rows: list[list[str]] = [[]]
+        self.joined: list[bool] = [False]
+        self.row = 0
+        self.cursor = 0
+        self.pending = False
+        self.main_screen: tuple | None = None
+        self.screens: dict[int, list[str]] = {}
+
+    <<terminal rows methods>>
+<<import the Unicode database>>=
+import unicodedata
+@
+
+The replay reads the transcript one sequence or character at a time.
+A mark of the width ([[mark_window_columns]] below) changes the width
+from where it stands.  The escape sequences that are not CSI keep the
+treatment they had in the line-based replay, with one addition: the
+reverse index moves up a row once a width is known.  Without a width,
+the [[\x1bM]] falls through as it always did.
+
+<<terminal rows methods>>=
+def feed(self, text: str) -> TerminalRows:
+    """Replay `text` and return the rows."""
 
     text = expand_caret_csi_notation(text)
-    rendered = []
-    line = []
-    cursor = 0
     index = 0
     while index < len(text):
+        mark = COLUMNS_MARK_RE.match(text, index)
+        if mark is not None:
+            self.set_columns(int(mark.group(1)))
+            index = mark.end()
+            continue
         parsed = parse_csi_sequence(text, index)
         if parsed is not None:
             sequence, index = parsed
-            line, cursor = apply_csi_sequence(line, cursor, sequence)
+            self.apply_csi(sequence)
             continue
-
         character = text[index]
         index += 1
-
         if character == "\x1b" and index < len(text):
-            next_character = text[index]
-            if next_character in {"b", "f"}:
-                index += 1
-                cursor = move_cursor_by_words(
-                    line,
-                    cursor,
-                    1,
-                    forward=next_character == "f",
-                )
+            consumed = self.apply_escape(text, index)
+            if consumed:
+                index += consumed
                 continue
-            if next_character == "O" and index + 1 < len(text):
-                ss3_final = text[index + 1]
-                index += 2
-                if ss3_final == "C":
-                    cursor = cursor + 1
-                elif ss3_final == "D":
-                    cursor = max(0, cursor - 1)
-                elif ss3_final == "H":
-                    cursor = 0
-                elif ss3_final == "F":
-                    cursor = len(line)
-                continue
-            if next_character in {"=", ">", "7", "8"}:
-                index += 1
-                continue
+        self.apply_character(character)
+    return self
+@
 
-        if character == "\r":
-            cursor = 0
-            continue
-        if character == "\n":
-            rendered.append("".join(line))
-            rendered.append("\n")
-            line = []
-            cursor = 0
-            continue
-        if character in {"\b", "\x7f"}:
-            cursor = max(0, cursor - 1)
-            continue
-        if ord(character) < 0x20 and character != "\t":
-            continue
+<<terminal rows methods>>=
+def apply_escape(self, text: str, index: int) -> int:
+    """Replay the escape whose `\x1b` stands before `index`.
 
-        if cursor > len(line):
-            line.extend(" " for _ in range(cursor - len(line)))
-        if cursor == len(line):
-            line.append(character)
-        else:
-            line[cursor] = character
-        cursor += 1
+    Return how many characters after the `\x1b` it took; zero leaves
+    them to be read as characters.
+    """
 
-    if line:
-        rendered.append("".join(line))
-    return "".join(rendered)
+    next_character = text[index]
+    if next_character in {"b", "f"}:
+        self.cursor = move_cursor_by_words(
+            self.rows[self.row],
+            self.cursor,
+            1,
+            forward=next_character == "f",
+        )
+        return 1
+    if next_character == "O" and index + 1 < len(text):
+        ss3_final = text[index + 1]
+        if ss3_final == "C":
+            self.cursor = self.cursor + 1
+        elif ss3_final == "D":
+            self.cursor = max(0, self.cursor - 1)
+        elif ss3_final == "H":
+            self.cursor = 0
+        elif ss3_final == "F":
+            self.cursor = len(self.rows[self.row])
+        return 2
+    if next_character in {"=", ">", "7", "8"}:
+        return 1
+    if next_character == "M" and self.columns:
+        self.move_rows(-1)
+        return 1
+    return 0
+@
+
+A plain character either moves the cursor or is written.  The other
+control characters, such as the bell of a failed completion, are not
+shown by a terminal and are dropped.
+
+<<terminal rows methods>>=
+def apply_character(self, character: str) -> None:
+    """Replay one character that is not part of an escape sequence."""
+
+    if character == "\r":
+        self.cursor = 0
+        self.pending = False
+    elif character == "\n":
+        self.pending = False
+        self.next_row()
+    elif character in {"\b", "\x7f"}:
+        self.cursor = max(0, self.cursor - 1)
+        self.pending = False
+    elif character == "\t" and self.columns:
+        self.tab()
+    elif ord(character) < 0x20 and character != "\t":
+        return
+    else:
+        self.write(character)
+@
+
+Writing is where the margin acts.  A character that does not fit in
+the row, because a wrap is pending or because it is wide and only one
+cell is left, first wraps to the next row.  Without a width every
+character takes one cell, as in the line-based replay.
+
+<<terminal rows methods>>=
+def write(self, character: str) -> None:
+    """Write `character` at the cursor, wrapping at the margin."""
+
+    width = self.width_of(character)
+    if width == 0:
+        self.combine(character)
+        return
+    if self.columns and (
+        self.pending or self.cursor + width > self.columns
+    ):
+        self.wrap()
+    cells = self.rows[self.row]
+    if self.cursor > len(cells):
+        cells.extend(" " for _ in range(self.cursor - len(cells)))
+    cells[self.cursor : self.cursor + width] = [character] + [""] * (
+        width - 1
+    )
+    self.cursor += width
+    if self.columns and self.cursor >= self.columns:
+        self.cursor = self.columns - 1
+        self.pending = True
+@
+
+<<terminal rows methods>>=
+def width_of(self, character: str) -> int:
+    """Return the cells `character` takes: 1, or 0 or 2 with a width."""
+
+    if not self.columns:
+        return 1
+    if self.unicode.combining(character):
+        return 0
+    if self.unicode.east_asian_width(character) in {"W", "F"}:
+        return 2
+    return 1
+@
+
+A combining character belongs to the character before the cursor, or
+under it while a wrap is pending, skipping the empty second cell of a
+wide one.
+
+<<terminal rows methods>>=
+def combine(self, character: str) -> None:
+    """Add a combining `character` to the cell it combines with."""
+
+    cells = self.rows[self.row]
+    target = self.cursor if self.pending else self.cursor - 1
+    while 0 <= target < len(cells) and cells[target] == "":
+        target -= 1
+    if 0 <= target < len(cells):
+        cells[target] += character
+@
+
+A tab moves without writing, as on a terminal.  Where it moves past
+the end of the row, though, we keep the tab in the cell it starts
+from and leave the cells it skips empty, so that the text still reads
+\enquote{a\textbackslash tb} as it did before the width was known.
+
+<<terminal rows methods>>=
+def tab(self) -> None:
+    """Move to the next tab stop, never past the margin."""
+
+    stop = min((self.cursor // TAB_STOP + 1) * TAB_STOP, self.columns - 1)
+    cells = self.rows[self.row]
+    if self.cursor >= len(cells) and stop > self.cursor:
+        cells.extend(" " for _ in range(self.cursor - len(cells)))
+        cells.extend(["\t"] + [""] * (stop - self.cursor - 1))
+    self.cursor = max(self.cursor, stop)
+<<constants>>=
+TAB_STOP = 8
+@
+
+A wrap marks the row as continued and moves to the start of the next
+row; a newline moves there without the mark.  Both add a row only at
+the bottom.
+
+<<terminal rows methods>>=
+def wrap(self) -> None:
+    """Continue the current row on the next one."""
+
+    self.joined[self.row] = True
+    self.next_row()
+
+
+def next_row(self) -> None:
+    """Move to the first column of the row below, adding it if needed."""
+
+    if self.row == len(self.rows) - 1:
+        self.rows.append([])
+        self.joined.append(False)
+    self.row += 1
+    self.cursor = 0
+    self.pending = False
+
+
+def move_rows(self, count: int) -> None:
+    """Move `count` rows down (up if negative), within the rows."""
+
+    self.row = min(max(0, self.row + count), len(self.rows) - 1)
+    self.pending = False
+@
+
+The CSI sequences are where the two kinds of replay differ most.
+Without a width, every sequence goes to [[apply_csi_sequence]], which
+edits the current row as it always edited the line.  With a width,
+the moves between rows, the prompt's mark and the alternate screen are
+handled first; the other edits then act on the current row, and the
+result is held to the margin.  Only the sequences that move the
+cursor or edit the row cancel a pending wrap: a colour change between
+the last character of a row and the next character does not stop the
+wrap on a terminal either.
+
+<<terminal rows methods>>=
+def apply_csi(self, sequence: str) -> None:
+    """Replay one CSI sequence."""
+
+    if self.columns and self.apply_csi_across_rows(sequence):
+        return
+    self.rows[self.row], self.cursor = apply_csi_sequence(
+        self.rows[self.row], self.cursor, sequence
+    )
+    if not self.columns:
+        return
+    final, parameter = sequence[-1], sequence[2:-1]
+    if final in CURSOR_EDIT_FINALS:
+        self.pending = False
+    del self.rows[self.row][self.columns :]
+    self.cursor = min(self.cursor, self.columns - 1)
+    if final == "K" and parameter in {"", "0", "2"}:
+        self.joined[self.row] = False
+<<constants>>=
+CURSOR_EDIT_FINALS = set("ABCDFGHKP@~")
+@
+
+<<terminal rows methods>>=
+def apply_csi_across_rows(self, sequence: str) -> bool:
+    """Replay `sequence` if it concerns rows; return whether it did."""
+
+    final, parameter = sequence[-1], sequence[2:-1]
+    count = csi_count(parameter)
+    if sequence == PROMPT_MARK:
+        if self.cursor or self.pending:
+            self.next_row()
+        return True
+    if sequence in ALTERNATE_SCREEN_ENTERED:
+        self.enter_alternate_screen()
+        return True
+    if sequence in ALTERNATE_SCREEN_LEFT:
+        self.leave_alternate_screen()
+        return True
+    if final in {"A", "B"} and count is not None:
+        self.move_rows(-count if final == "A" else count)
+        return True
+    if final == "G" and count is not None:
+        self.cursor = min(max(count, 1), self.columns) - 1
+        self.pending = False
+        return True
+    return False
+<<constants>>=
+PROMPT_MARK = "\x1b[?2004h"
+ALTERNATE_SCREEN_ENTERED = {"\x1b[?1049h", "\x1b[?1047h", "\x1b[?47h"}
+ALTERNATE_SCREEN_LEFT = {"\x1b[?1049l", "\x1b[?1047l", "\x1b[?47l"}
+@
+
+Entering the alternate screen puts the main rows aside, and leaving it
+brings them back with the cursor where it was.  A second entry while
+the alternate screen is shown changes nothing, as on a terminal.
+
+<<terminal rows methods>>=
+def enter_alternate_screen(self) -> None:
+    """Put the main rows aside and start an empty screen."""
+
+    if self.main_screen is not None:
+        return
+    self.main_screen = (
+        self.rows, self.joined, self.row, self.cursor, self.pending
+    )
+    self.rows, self.joined = [[]], [False]
+    self.row, self.cursor, self.pending = 0, 0, False
+
+
+def leave_alternate_screen(self) -> None:
+    """Keep the alternate screen's text and go back to the main rows."""
+
+    if self.main_screen is None:
+        return
+    shown = self.text_of_rows({})
+    (
+        self.rows, self.joined, self.row, self.cursor, self.pending
+    ) = self.main_screen
+    self.main_screen = None
+    if shown.strip():
+        self.screens.setdefault(self.row, []).append(shown)
+@
+
+A change of width keeps the rows as they are and holds the cursor
+inside the new margin.  Any wrap that was pending belonged to the old
+margin.
+
+<<terminal rows methods>>=
+def set_columns(self, columns: int) -> None:
+    """Lay out what follows in rows of `columns` cells."""
+
+    self.columns = columns
+    self.cursor = min(self.cursor, columns - 1)
+    self.pending = False
+@
+
+The text joins the rows: a hard break becomes a newline, a soft wrap
+nothing, and the texts of alternate screens stand on lines of their
+own before the row they were left at.  A transcript that ends while a
+full-screen program still runs is read as if the program had left.
+
+<<terminal rows methods>>=
+def text(self) -> str:
+    """Return the text of the rows, one line per row not wrapped."""
+
+    self.leave_alternate_screen()
+    return self.text_of_rows(self.screens)
+
+
+def text_of_rows(self, screens: dict[int, list[str]]) -> str:
+    """Return the text of the current rows with `screens` before rows."""
+
+    parts = []
+    for index, cells in enumerate(self.rows):
+        for shown in screens.get(index, ()):
+            parts.append(shown if shown.endswith("\n") else shown + "\n")
+        parts.append("".join(cells))
+        if index < len(self.rows) - 1 and not self.joined[index]:
+            parts.append("\n")
+    return "".join(parts)
+@
+
+The function the normaliser calls stays what it was, a text in and a
+text out; the width travels in the text as marks.
+
+<<functions>>=
+def apply_line_editing(text: str) -> str:
+    """Return ``text`` after replaying terminal line editing.
+
+    Marks of the terminal's width (see `mark_window_columns`) make the
+    replay wrap rows at that width.
+    """
+
+    return TerminalRows().feed(text).text()
+@
+
+\paragraph{The width in the text.}  [[recorded_text]] puts the widths
+that a shell result carries into its transcript as marks, at the
+places where they were recorded, so that the normaliser and every
+check built on it read them without a new parameter.  A mark has the
+form of an OSC string, which terminals ignore and
+[[strip_string_terminators]] (below) would remove if it reached it.
+The marks exist only in the text handed to the checks; the transcript
+that is saved and reviewed stays as the shell wrote it.
+
+A width noted while an escape sequence was still arriving would cut
+the sequence in two, and its parts would be read as text, so a mark
+that falls inside a sequence moves to its end.
+
+<<functions>>=
+def mark_window_columns(
+    transcript: str,
+    window_columns: tuple[tuple[int, int], ...],
+) -> str:
+    """Return `transcript` with a mark of the width where it changed."""
+
+    pieces = []
+    start = 0
+    for offset, columns in window_columns:
+        offset = min(max(start, offset), len(transcript))
+        offset = outside_escape(transcript, offset)
+        pieces.append(transcript[start:offset])
+        pieces.append(COLUMNS_MARK.format(columns))
+        start = offset
+    pieces.append(transcript[start:])
+    return "".join(pieces)
+<<constants>>=
+COLUMNS_MARK = "\x1b]pytorial;columns={}\x07"
+COLUMNS_MARK_RE = re.compile(r"\x1b\]pytorial;columns=(\d+)\x07")
+@
+
+<<functions>>=
+def outside_escape(text: str, offset: int) -> int:
+    """Return `offset`, or the end of the escape sequence it falls in."""
+
+    start = text.rfind("\x1b", 0, offset)
+    if start < 0:
+        return offset
+    escape = TERMINAL_ESCAPE_RE.match(text, start)
+    if escape is not None and escape.end() > offset:
+        return escape.end()
+    return offset
+<<constants>>=
+TERMINAL_ESCAPE_RE = re.compile(
+    r"\x1b(?:\[[0-?]*[ -/]*[@-~]|[\]P][^\x07\x1b]*(?:\x07|\x1b\\)|O.|.)",
+    re.DOTALL,
+)
+@
+
+Let's verify the rules one by one on short texts, each with its
+contrast: the same bytes without a width, or without the sequence
+that the rule is about.
+
+<<test functions>>=
+def test_a_row_that_fills_up_continues_on_the_next():
+    typed = "abcdefghij" + " \r" + "klm\r\n"
+
+    assert apply_line_editing(mark(10) + typed) == "abcdefghijklm\n"
+    assert apply_line_editing(typed) == "klmdefghij \n"
+    assert apply_line_editing(mark(10) + "50% \rdone\r\n") == "done\n"
+
+
+def test_a_newline_into_a_wrapped_row_keeps_the_line_whole():
+    corrected = (
+        "abcdefghijKL" + "\x1b[A" + "X" + "\r\n" + "\x1b[C" * 2
+        + "\r\n" + "NEXT\r\n"
+    )
+
+    assert apply_line_editing(mark(10) + corrected) == (
+        "abXdefghijKL\nNEXT\n"
+    )
+    assert apply_line_editing(corrected) == "abcdefghijKLX\n\nNEXT\n"
+
+
+def test_an_erase_ends_the_soft_wrap_of_its_row():
+    exact = "abcdefghij \r" + "\x1b[A" + "\x1b[C" * 9 + "\x1b[Kj\r\nout\r\n"
+
+    assert apply_line_editing(mark(10) + exact) == "abcdefghij\nout\n"
+    assert apply_line_editing(
+        mark(10) + exact.replace("\x1b[K", "")
+    ) == "abcdefghijout\n"
+
+
+def test_the_reverse_index_moves_up_only_with_a_width():
+    text = "abcdefghij \rk" + "\x1bM" + "X\r\n"
+
+    assert apply_line_editing(mark(10) + text) == "aXcdefghijk"
+    assert apply_line_editing(text) == "kMXdefghij \n"
+
+
+def test_moves_along_a_row_stop_at_the_margin():
+    assert apply_line_editing(mark(5) + "ab\x1b[9CX\r\n") == "ab  X\n"
+    assert apply_line_editing("ab\x1b[9CX\r\n") == "ab         X\n"
+    assert apply_line_editing(mark(5) + "abcd\x1b[2GX\r\n") == "aXcd\n"
+
+
+def test_an_insertion_pushes_the_end_of_the_row_off_the_margin():
+    text = "abcde" + "f" + "\x1b[A" + "\x1b[2@" + "XY" + "\r\n\r\n"
+
+    assert apply_line_editing(mark(5) + text) == "aXYbcf\n"
+
+
+def test_a_tab_moves_to_the_next_stop_and_stays_in_the_text():
+    assert apply_line_editing(mark(20) + "a\tb\r\x1b[8CX\r\n") == "a\tX\n"
+    assert apply_line_editing(mark(10) + "abcdefgh\tX\r\x1b[9CY\r\n") == (
+        "abcdefgh\tY\n"
+    )
+
+
+def test_a_colour_change_does_not_cancel_a_pending_wrap():
+    assert apply_line_editing(mark(4) + "abcd\x1b[0me\r\n") == "abcde\n"
+
+
+def test_wide_and_combining_characters_take_their_cells():
+    wide = "\u65e5"
+
+    assert apply_line_editing(mark(5) + "ab" + wide * 2 + "c\r\n") == (
+        "ab" + wide * 2 + "c\n"
+    )
+    assert apply_line_editing(mark(5) + "abcd" + wide + "\r\x1b[Cx") == (
+        "abcd" + wide + "x"
+    )
+    assert apply_line_editing(mark(3) + "cafe\u0301!\r\n") == (
+        "cafe\u0301!\n"
+    )
+    assert apply_line_editing(mark(3) + "ab" + "c\u0301" + "d") == (
+        "abc\u0301d"
+    )
+
+
+def test_a_prompt_mark_starts_a_row_of_its_own_with_a_width():
+    text = "abc" + PROMPT_MARK + "$ ls\r\n"
+
+    assert apply_line_editing(mark(80) + text) == "abc\n$ ls\n"
+    assert apply_line_editing(text) == "abc$ ls\n"
+
+
+def test_the_alternate_screen_keeps_the_main_rows_and_its_cursor():
+    text = (
+        "$ less f\r\n" + "\x1b[?1049h" + "1\r\n2\r\n" + "\x1b[A\x1b[A"
+        + "\x1b[?1049l" + "$ ls\r\n"
+    )
+
+    without_screen = text.replace("\x1b[?1049h", "").replace("\x1b[?1049l", "")
+
+    assert apply_line_editing(mark(80) + text) == "$ less f\n1\n2\n$ ls\n"
+    assert apply_line_editing(mark(80) + without_screen) == (
+        "$ less f\n$ ls\n2\n"
+    )
+
+
+def test_a_change_of_width_applies_from_its_mark_on():
+    text = mark(10) + "abcdefghij \rk\r\n" + mark(5) + "abcde \rf\r\n"
+
+    assert apply_line_editing(text) == "abcdefghijk\nabcdef\n"
+
+
+def test_a_mark_inside_an_escape_moves_to_its_end():
+    marked = mark_window_columns("ab\x1b[1Pcd", ((0, 80), (4, 40)))
+
+    assert marked == mark(80) + "ab\x1b[1P" + mark(40) + "cd"
+    assert mark_window_columns("abc", ((5, 9),)) == "abc" + mark(9)
+
+
+def mark(columns):
+    return COLUMNS_MARK.format(columns)
 @
 
 \subsection{Stripping string-terminated controls}
@@ -2729,10 +3363,14 @@ which are common in a student's prompt theme.  If we let those payloads reach
 [[apply_line_editing]], the [[\x1b]] is dropped as a control byte but the
 [[]]] or [[P]] and the rest of the payload are inserted as content, leaving
 fragments such as [[]0;hello]] in the matched text.  We therefore remove whole
-strings up front, before any line-edit replay.
+strings up front, before any line-edit replay.  The one OSC string kept
+is our own mark of the terminal's width (\cref{run-terminal-rows}),
+which the replay that comes next must still see.
 
 <<constants>>=
-OSC_DCS_RE = re.compile(r"\x1b[\]P][^\x07\x1b]*(?:\x07|\x1b\\)")
+OSC_DCS_RE = re.compile(
+    r"\x1b(?!\]pytorial;columns=)[\]P][^\x07\x1b]*(?:\x07|\x1b\\)"
+)
 @
 
 <<functions>>=
@@ -2761,6 +3399,14 @@ def test_strip_string_terminators_removes_osc_hyperlink_pair():
     )
 
     assert cleaned == "click!"
+
+
+def test_the_width_mark_is_kept_for_the_replay_and_then_gone():
+    width = COLUMNS_MARK.format(80)
+    text = width + "\x1b]0;title\x07$ ls\r\n"
+
+    assert strip_string_terminators(text) == width + "$ ls\r\n"
+    assert normalise_recorded_text(text) == "$ ls\n"
 @
 
 
@@ -3037,6 +3683,539 @@ def test_transcript_matches_patterns_replays_full_line_erase():
         "echo wrong\r\x1b[2Kecho right\r\n",
         (TextMatch("echo wrong"),),
     ) is False
+@
+
+
+\subsection{Reading what a learner typed}
+\label{run-typed-visits}
+
+The tests below read recordings: the transcripts and widths that
+[[run_interactive_shell]] returned while a real bash ran on a terminal
+of 80 or 40 columns and the command was typed a key at a time
+([[typed_visit]] in \cref{shell-recorded-columns}, the home directory
+a scratch one).  A recording stands in for the learner, since a test
+cannot type on the learner's terminal; the last test of this section
+records the same kind of visit again on the machine that runs the
+tests, so that a change in bash or readline shows.  The prompt is that
+of a host's lesson with a long name, which brings the margin closer.
+Each typed command is an [[echo]], so what bash printed says which
+command it received: the read line must be the prompt and exactly that
+command.
+
+<<recorded typed visits>>=
+TYPED_VISITS = {
+  "wrap-80": (
+    (
+      "\x1b[?2004hscholar-with-an-agent $ echo sessions labels sketching-"
+      "birds reject guided-walk  \r--untag\r\n\x1b[?2004l\rsessions label"
+      "s sketching-birds reject guided-walk --untag\r\n\x1b[?2004hscholar"
+      "-with-an-agent $ exit\r\n\x1b[?2004l\rexit\r\n"
+    ),
+    ((0, 80),),
+  ),
+  "wrap-40": (
+    (
+      "\x1b[?2004hscholar-with-an-agent $ echo sessions la \rbels sketchi"
+      "ng-birds reject guided-walk  \r--untag\r\n\x1b[?2004l\rsessions la"
+      "bels sketching-birds reject guided-walk --untag\r\n\x1b[?2004hscho"
+      "lar-with-an-agent $ exit\r\n\x1b[?2004l\rexit\r\n"
+    ),
+    ((0, 40),),
+  ),
+  "two-wraps-80": (
+    (
+      "\x1b[?2004hscholar-with-an-agent $ echo the quick brown fox jumps "
+      "over the lazy dog and the \r quick brown fox jumps over the lazy d"
+      "og again until the margin is crossed twice \r --flag\r\n\x1b[?2004"
+      "l\rthe quick brown fox jumps over the lazy dog and the quick brown"
+      " fox jumps over the lazy dog again until the margin is crossed twi"
+      "ce --flag\r\n\x1b[?2004hscholar-with-an-agent $ exit\r\n\x1b[?2004"
+      "l\rexit\r\n"
+    ),
+    ((0, 80),),
+  ),
+  "two-wraps-40": (
+    (
+      "\x1b[?2004hscholar-with-an-agent $ echo the quick b \rrown fox jum"
+      "ps over the lazy dog and the \r quick brown fox jumps over the laz"
+      "y dog \r again until the margin is crossed twice \r --flag\r\n\x1b"
+      "[?2004l\rthe quick brown fox jumps over the lazy dog and the quick"
+      " brown fox jumps over the lazy dog again until the margin is cross"
+      "ed twice --flag\r\n\x1b[?2004hscholar-with-an-agent $ exit\r\n\x1b"
+      "[?2004l\rexit\r\n"
+    ),
+    ((0, 40),),
+  ),
+  "exact-80": (
+    (
+      "\x1b[?2004hscholar-with-an-agent $ echo exact-width-exact-width-ex"
+      "act-width-exact-width-exa \r\x1b[A"
+      + "\x1b[C" * 79
+      + "\x1b[Ka\r\n\x1b[?2004l\rexact-width-exact-width-exact-width-exact-"
+      "width-exa\r\n\x1b[?2004hscholar-with-an-agent $ exit\r\n\x1b[?2004"
+      "l\rexit\r\n"
+    ),
+    ((0, 80),),
+  ),
+  "exact-40": (
+    (
+      "\x1b[?2004hscholar-with-an-agent $ echo exact-width \r\x1b[A"
+      + "\x1b[C" * 39
+      + "\x1b[Kh\r\n\x1b[?2004l\rexact-width\r\n\x1b[?2004hscholar-with-an-"
+      "agent $ exit\r\n\x1b[?2004l\rexit\r\n"
+    ),
+    ((0, 40),),
+  ),
+  "left-over-margin-80": (
+    (
+      "\x1b[?2004hscholar-with-an-agent $ echo sessions labels sketching-"
+      "birds reject guided-waXk  \r--untag\x08\x08\x08\x08\x08\x08\r\x1b["
+      "A"
+      + "\x1b[C" * 79
+      + "\x08\x08k --\x1b[1P\x1b[A"
+      + "\x1b[C" * 76
+      + "lk -\x1b[1@-\x1b[A"
+      + "\x1b[C" * 76
+      + "\r\n\r\r\n\x1b[?2004l\rsessions labels sketching-birds reject guid"
+      "ed-walk --untag\r\n\x1b[?2004hscholar-with-an-agent $ exit\r\n\x1b"
+      "[?2004l\rexit\r\n"
+    ),
+    ((0, 80),),
+  ),
+  "left-over-margin-40": (
+    (
+      "\x1b[?2004hscholar-with-an-agent $ echo sessionsXla \rbels sketchi"
+      "ng-birds reject guided-walk  \r--untag\x08\x08\x08\x08\x08\x08\r"
+      "\x1b[A"
+      + "\x1b[C" * 39
+      + "\x08\x08\x08\x08\x08\x08\x08\x08\x08\x08\x08\x08\x08\x08\x08\x08"
+      "\x08\x08\x08\x08\x08\x08\x08\x08\x08\x08\x08\x08\x08\x08\x08\x08"
+      "\x08\x08\x08\x08\x08\x08\r\x1b[A"
+      + "\x1b[C" * 39
+      + "\x08\x08labels sketching-birds reject guided-walk --\x1b[1P\x1b[A"
+      "\x1b[A"
+      + "\x1b[C" * 36
+      + " labels sketching-birds reject guided-walk -\x1b[1@-\x1b[A\x1b[A"
+      + "\x1b[C" * 36
+      + "\r\n\r\n\r\r\n\x1b[?2004l\rsessions labels sketching-birds reject "
+      "guided-walk --untag\r\n\x1b[?2004hscholar-with-an-agent $ exit\r\n"
+      "\x1b[?2004l\rexit\r\n"
+    ),
+    ((0, 40),),
+  ),
+  "backspace-over-margin-80": (
+    (
+      "\x1b[?2004hscholar-with-an-agent $ echo sessions labels sketching-"
+      "birds reject guided-walk  \rWRONG-TEXT\x08\x1b[K\x08\x1b[K\x08\x1b"
+      "[K\x08\x1b[K\x08\x1b[K\x08\x1b[K\x08\x1b[K\x08\x1b[K\x08\x1b[K\r"
+      "\x1b[K\x1b[A"
+      + "\x1b[C" * 79
+      + "\x1b[K\r\n\r\x1b[K\x1b[A"
+      + "\x1b[C" * 79
+      + "\x08\x1b[K\x08\x1b[K\x08\x1b[K\x08\x1b[K\x08\x1b[K-walk  \r--untag"
+      "\r\n\x1b[?2004l\rsessions labels sketching-birds reject guided-wal"
+      "k --untag\r\n\x1b[?2004hscholar-with-an-agent $ exit\r\n\x1b[?2004"
+      "l\rexit\r\n"
+    ),
+    ((0, 80),),
+  ),
+  "backspace-over-margin-40": (
+    (
+      "\x1b[?2004hscholar-with-an-agent $ echo sessions la \rWRONG-TEXT"
+      "\x08\x1b[K\x08\x1b[K\x08\x1b[K\x08\x1b[K\x08\x1b[K\x08\x1b[K\x08"
+      "\x1b[K\x08\x1b[K\x08\x1b[K\r\x1b[K\x1b[A"
+      + "\x1b[C" * 39
+      + "\x1b[K\r\n\r\x1b[K\x1b[A"
+      + "\x1b[C" * 39
+      + "\x08\x1b[K\x08\x1b[K\x08\x1b[K\x08\x1b[K\x08\x1b[Kons la \rbels sk"
+      "etching-birds reject guided-walk  \r--untag\r\n\x1b[?2004l\rsessio"
+      "ns labels sketching-birds reject guided-walk --untag\r\n\x1b[?2004"
+      "hscholar-with-an-agent $ exit\r\n\x1b[?2004l\rexit\r\n"
+    ),
+    ((0, 40),),
+  ),
+  "resize-80": (
+    (
+      "\x1b[?2004hscholar-with-an-agent $ echo sessions labels sketching-"
+      "birds reject gu\r\x1b[K\rscholar-with-an-agent $ echo sessions lab"
+      "els sketching-birds reject guided-walk  \r--untag\r\n\x1b[?2004l\r"
+      "sessions labels sketching-birds reject guided-walk --untag\r\n\x1b"
+      "[?2004hscholar-with-an-agent $ exit\r\n\x1b[?2004l\rexit\r\n"
+    ),
+    ((0, 80), (78, 40)),
+  ),
+  "resize-40": (
+    (
+      "\x1b[?2004hscholar-with-an-agent $ echo s\r\x1b[K\rscholar-with-an"
+      "-agent $ echo sessions labels sketching-birds reject guided-walk  "
+      "\r--untag\r\n\x1b[?2004l\rsessions labels sketching-birds reject g"
+      "uided-walk --untag\r\n\x1b[?2004hscholar-with-an-agent $ exit\r\n"
+      "\x1b[?2004l\rexit\r\n"
+    ),
+    ((0, 40), (38, 80)),
+  ),
+  "resize-60-80": (
+    (
+      "\x1b[?2004hscholar-with-an-agent $ ech\r\x1b[K\rscholar-with-an-ag"
+      "ent $ echo sessions labels sketching-birds \r reject guided-walk -"
+      "-untag\r\n\x1b[?2004l\rsessions labels sketching-birds reject guid"
+      "ed-walk --untag\r\n\x1b[?2004hscholar-with-an-agent $ exit\r\n\x1b"
+      "[?2004l\rexit\r\n"
+    ),
+    ((0, 80), (35, 60)),
+  ),
+  "resize-60-40": (
+    (
+      "\x1b[?2004hscholar-with-an-agent $ ech\r\x1b[K\rscholar-with-an-ag"
+      "ent $ echo sessions labels sketching-birds \r reject guided-walk -"
+      "-untag\r\n\x1b[?2004l\rsessions labels sketching-birds reject guid"
+      "ed-walk --untag\r\n\x1b[?2004hscholar-with-an-agent $ exit\r\n\x1b"
+      "[?2004l\rexit\r\n"
+    ),
+    ((0, 40), (35, 60)),
+  ),
+  "resize-wrapped-80": (
+    (
+      "\x1b[?2004hscholar-with-an-agent $ echo sessions labels sketching-"
+      "birds reject guided-walk  \r--unt\r\x1b[K\r\x1b[A\x1b[K\rscholar-w"
+      "ith-an-agent $ echo sessions labels sketching-birds reject guided-"
+      "walk --untag\r\n\x1b[?2004l\rsessions labels sketching-birds rejec"
+      "t guided-walk --untag\r\n\x1b[?2004hscholar-with-an-agent $ exit\r"
+      "\n\x1b[?2004l\rexit\r\n"
+    ),
+    ((0, 80), (95, 40)),
+  ),
+  "resize-wrapped-40": (
+    (
+      "\x1b[?2004hscholar-with-an-agent $ echo sessions la \rbels \r\x1b["
+      "K\r\x1b[A\x1b[K\rscholar-with-an-agent $ echo sessions labels sket"
+      "ching-birds reject guided-walk  \r--untag\r\n\x1b[?2004l\rsessions"
+      " labels sketching-birds reject guided-walk --untag\r\n\x1b[?2004hs"
+      "cholar-with-an-agent $ exit\r\n\x1b[?2004l\rexit\r\n"
+    ),
+    ((0, 40), (55, 80)),
+  ),
+  "open-line-80": (
+    (
+      "\x1b[?2004hscholar-with-an-agent $ printf abc\r\n\x1b[?2004l\rabc"
+      "\x1b[?2004hscholar-with-an-agent $ echo sessions labels sketching-"
+      "birds reject guided-walk  \r--untag\r\n\x1b[?2004l\rsessions label"
+      "s sketching-birds reject guided-walk --untag\r\n\x1b[?2004hscholar"
+      "-with-an-agent $ exit\r\n\x1b[?2004l\rexit\r\n"
+    ),
+    ((0, 80),),
+  ),
+  "open-line-40": (
+    (
+      "\x1b[?2004hscholar-with-an-agent $ printf abc\r\n\x1b[?2004l\rabc"
+      "\x1b[?2004hscholar-with-an-agent $ echo sessions la \rbels sketchi"
+      "ng-birds reject guided-walk  \r--untag\r\n\x1b[?2004l\rsessions la"
+      "bels sketching-birds reject guided-walk --untag\r\n\x1b[?2004hscho"
+      "lar-with-an-agent $ exit\r\n\x1b[?2004l\rexit\r\n"
+    ),
+    ((0, 40),),
+  ),
+  "open-line-no-paste-80": (
+    (
+      "\x1b[?2004hscholar-with-an-agent $ bind 'set enable-bracketed-past"
+      "e off'\r\n\x1b[?2004l\rscholar-with-an-agent $ printf abc\r\nabcsc"
+      "holar-with-an-agent $ echo sessions labels sketching-birds reject "
+      "guided-walk  \r--untag\r\nsessions labels sketching-birds reject g"
+      "uided-walk --untag\r\nscholar-with-an-agent $ exit\r\nexit\r\n"
+    ),
+    ((0, 80),),
+  ),
+  "open-line-no-paste-40": (
+    (
+      "\x1b[?2004hscholar-with-an-agent $ bind 'set enable \r-bracketed-p"
+      "aste off'\r\n\x1b[?2004l\rscholar-with-an-agent $ printf abc\r\nab"
+      "cscholar-with-an-agent $ echo sessions la \rbels sketching-birds r"
+      "eject guided-walk  \r--untag\r\nsessions labels sketching-birds re"
+      "ject guided-walk --untag\r\nscholar-with-an-agent $ exit\r\nexit\r"
+      "\n"
+    ),
+    ((0, 40),),
+  ),
+  "less-80": (
+    (
+      "\x1b[?2004hscholar-with-an-agent $ seq 100 > f\r\n\x1b[?2004l\r"
+      "\x1b[?2004hscholar-with-an-agent $ less f\r\n\x1b[?2004l\r\x1b[?10"
+      "49h\x1b[22;0;0t\x1b[24;1H\x1b[?1h\x1b=\r1\r\n2\r\n3\r\n4\r\n5\r\n6"
+      "\r\n7\r\n8\r\n9\r\n10\r\n11\r\n12\r\n13\r\n14\r\n15\r\n16\r\n17\r"
+      "\n18\r\n19\r\n20\r\n21\r\n22\r\n23\r\n\x1b[7mf\x1b[27m\x1b[K\r\x1b"
+      "[K\x1b[?1l\x1b>\x1b[?1049l\x1b[23;0;0t\x1b[?2004hscholar-with-an-a"
+      "gent $ echo sessions labels sketching-birds reject guided-walk  \r"
+      "--untag\r\n\x1b[?2004l\rsessions labels sketching-birds reject gui"
+      "ded-walk --untag\r\n\x1b[?2004hscholar-with-an-agent $ exit\r\n"
+      "\x1b[?2004l\rexit\r\n"
+    ),
+    ((0, 80),),
+  ),
+  "less-40": (
+    (
+      "\x1b[?2004hscholar-with-an-agent $ seq 100 > f\r\n\x1b[?2004l\r"
+      "\x1b[?2004hscholar-with-an-agent $ less f\r\n\x1b[?2004l\r\x1b[?10"
+      "49h\x1b[22;0;0t\x1b[24;1H\x1b[?1h\x1b=\r1\r\n2\r\n3\r\n4\r\n5\r\n6"
+      "\r\n7\r\n8\r\n9\r\n10\r\n11\r\n12\r\n13\r\n14\r\n15\r\n16\r\n17\r"
+      "\n18\r\n19\r\n20\r\n21\r\n22\r\n23\r\n\x1b[7mf\x1b[27m\x1b[K\r\x1b"
+      "[K\x1b[?1l\x1b>\x1b[?1049l\x1b[23;0;0t\x1b[?2004hscholar-with-an-a"
+      "gent $ echo sessions la \rbels sketching-birds reject guided-walk "
+      " \r--untag\r\n\x1b[?2004l\rsessions labels sketching-birds reject "
+      "guided-walk --untag\r\n\x1b[?2004hscholar-with-an-agent $ exit\r\n"
+      "\x1b[?2004l\rexit\r\n"
+    ),
+    ((0, 40),),
+  ),
+  "less-no-paste-80": (
+    (
+      "\x1b[?2004hscholar-with-an-agent $ bind 'set enable-bracketed-past"
+      "e off'\r\n\x1b[?2004l\rscholar-with-an-agent $ seq 100 > f\r\nscho"
+      "lar-with-an-agent $ less f\r\n\x1b[?1049h\x1b[22;0;0t\x1b[24;1H"
+      "\x1b[?1h\x1b=\r1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7\r\n8\r\n9\r\n10\r\n"
+      "11\r\n12\r\n13\r\n14\r\n15\r\n16\r\n17\r\n18\r\n19\r\n20\r\n21\r\n"
+      "22\r\n23\r\n\x1b[7mf\x1b[27m\x1b[K\r\x1b[K\x1b[?1l\x1b>\x1b[?1049l"
+      "\x1b[23;0;0tscholar-with-an-agent $ echo sessions labels sketching"
+      "-birds reject guided-walk  \r--untag\r\nsessions labels sketching-"
+      "birds reject guided-walk --untag\r\nscholar-with-an-agent $ exit\r"
+      "\nexit\r\n"
+    ),
+    ((0, 80),),
+  ),
+  "pasted-80": (
+    (
+      "\x1b[?2004hscholar-with-an-agent $ echo sessions labels sketching-"
+      "birds reject guided-walk --untag\r\n\x1b[?2004l\rsessions labels s"
+      "ketching-birds reject guided-walk --untag\r\n\x1b[?2004hscholar-wi"
+      "th-an-agent $ exit\r\n\x1b[?2004l\rexit\r\n"
+    ),
+    ((0, 80),),
+  ),
+  "pasted-40": (
+    (
+      "\x1b[?2004hscholar-with-an-agent $ echo sessions labels sketching-"
+      "birds reject guided-walk --untag\r\n\x1b[?2004l\rsessions labels s"
+      "ketching-birds reject guided-walk --untag\r\n\x1b[?2004hscholar-wi"
+      "th-an-agent $ exit\r\n\x1b[?2004l\rexit\r\n"
+    ),
+    ((0, 40),),
+  ),
+  "wide-40": (
+    (
+      "\x1b[?2004hscholar-with-an-agent $ echo \u65e5\u672c\u8a9e\u65e5"
+      "\u672c \x1b[K\u8a9e\u65e5\u672c\u8a9e\u65e5\u672c\u8a9e\u65e5"
+      "\u672c\u8a9e\u65e5\u672c\u8a9e\u65e5\u672c\u8a9e\u65e5\u672c\u8a9e"
+      " e \rnd\r\n\x1b[?2004l\r\u65e5\u672c\u8a9e\u65e5\u672c\u8a9e\u65e5"
+      "\u672c\u8a9e\u65e5\u672c\u8a9e\u65e5\u672c\u8a9e\u65e5\u672c\u8a9e"
+      "\u65e5\u672c\u8a9e\u65e5\u672c\u8a9e end\r\n\x1b[?2004hscholar-wit"
+      "h-an-agent $ exit\r\n\x1b[?2004l\rexit\r\n"
+    ),
+    ((0, 40),),
+  ),
+  "combining-40": (
+    (
+      "\x1b[?2004hscholar-with-an-agent $ echo cafe\u0301 cafe\u0301 c \r"
+      "afe\u0301 cafe\u0301 cafe\u0301 cafe\u0301 cafe\u0301 cafe\u0301 c"
+      "afe\u0301 cafe\u0301 c \rafe\u0301 cafe\u0301 end\r\n\x1b[?2004l\r"
+      "cafe\u0301 cafe\u0301 cafe\u0301 cafe\u0301 cafe\u0301 cafe\u0301 "
+      "cafe\u0301 cafe\u0301 cafe\u0301 cafe\u0301 cafe\u0301 cafe\u0301 "
+      "end\r\n\x1b[?2004hscholar-with-an-agent $ exit\r\n\x1b[?2004l\rexi"
+      "t\r\n"
+    ),
+    ((0, 40),),
+  ),
+  "progress-80": (
+    (
+      "\x1b[?2004hscholar-with-an-agent $ printf '50%% \\r75%% \\rdone\\n"
+      "'\r\n\x1b[?2004l\r50% \r75% \rdone\r\n\x1b[?2004hscholar-with-an-a"
+      "gent $ printf '%080d\\n' 0\r\n\x1b[?2004l\r00000000000000000000000"
+      "000000000000000000000000000000000000000000000000000000000\r\n\x1b["
+      "?2004hscholar-with-an-agent $ exit\r\n\x1b[?2004l\rexit\r\n"
+    ),
+    ((0, 80),),
+  ),
+  "tab-80": (
+    (
+      "\x1b[?2004hscholar-with-an-agent $ printf 'a\\tb\\n'\r\n\x1b[?2004"
+      "l\ra\x09b\r\n\x1b[?2004hscholar-with-an-agent $ echo sessions labe"
+      "ls sketching-birds reject guided-walk  \r--untag\r\n\x1b[?2004l\rs"
+      "essions labels sketching-birds reject guided-walk --untag\r\n\x1b["
+      "?2004hscholar-with-an-agent $ exit\r\n\x1b[?2004l\rexit\r\n"
+    ),
+    ((0, 80),),
+  ),
+}
+@
+
+The commands typed are these.  The first reaches the margin once at 80
+columns and twice at 40, the second twice at 80, and each exact
+command makes the line as long as the terminal is wide.  The wide and
+combining characters are written as escapes, since the woven document
+cannot set them.
+
+<<test functions>>=
+PROMPT_SIGN = "scholar-with-an-agent $ "
+TYPED = "echo sessions labels sketching-birds reject guided-walk --untag"
+TYPED_TWICE = (
+    "echo the quick brown fox jumps over the lazy dog and the quick "
+    "brown fox jumps over the lazy dog again until the margin is "
+    "crossed twice --flag"
+)
+EXACT_AT = {
+    80: "echo exact-width-exact-width-exact-width-exact-width-exa",
+    40: "echo exact-width",
+}
+TYPED_WIDE = "echo " + "\u65e5\u672c\u8a9e" * 8 + " end"
+TYPED_COMBINING = "echo " + "cafe\u0301 " * 12 + "end"
+<<recorded typed visits>>
+
+
+def read_lines(result):
+    """Return the lines the runner reads from one shell result."""
+    shown = normalise_recorded_text(recorded_text(result))
+    return [line.rstrip() for line in shown.splitlines()]
+
+
+def read_visit(name):
+    """Return the lines read from the recorded visit `name`."""
+    transcript, window_columns = TYPED_VISITS[name]
+    result = ShellResult("start", "end", 0, transcript)
+    return read_lines(with_window_columns(result, window_columns))
+@
+
+Each of the cases that \cref{run-terminal-rows} discusses is
+recorded at both widths: one and two wraps; a line exactly as wide as
+the terminal; a correction that goes back over the margin, once with
+the arrow keys and once with backspace; a resize to the other width
+while the line is typed, before it reaches the margin and after, and
+to 60 columns, a width that neither of the others is a multiple of; the
+output of [[printf abc]], which leaves the line open, before the
+prompt; [[less]] in between; and the same command pasted in one piece,
+which the terminal wraps by itself.  Lines with wide and with
+combining characters are recorded at 40 columns, and [[less]] once
+more with bracketed paste turned off, when bash writes no mark before
+its prompt.
+
+<<test functions>>=
+@pytest.mark.parametrize(
+    "name, command",
+    [
+        ("wrap-80", TYPED),
+        ("wrap-40", TYPED),
+        ("two-wraps-80", TYPED_TWICE),
+        ("two-wraps-40", TYPED_TWICE),
+        ("exact-80", EXACT_AT[80]),
+        ("exact-40", EXACT_AT[40]),
+        ("left-over-margin-80", TYPED),
+        ("left-over-margin-40", TYPED),
+        ("backspace-over-margin-80", TYPED),
+        ("backspace-over-margin-40", TYPED),
+        ("resize-80", TYPED),
+        ("resize-40", TYPED),
+        ("resize-60-80", TYPED),
+        ("resize-60-40", TYPED),
+        ("resize-wrapped-80", TYPED),
+        ("resize-wrapped-40", TYPED),
+        ("open-line-80", TYPED),
+        ("open-line-40", TYPED),
+        ("less-80", TYPED),
+        ("less-40", TYPED),
+        ("less-no-paste-80", TYPED),
+        ("pasted-80", TYPED),
+        ("pasted-40", TYPED),
+        ("wide-40", TYPED_WIDE),
+        ("combining-40", TYPED_COMBINING),
+    ],
+)
+def test_a_typed_command_is_read_as_bash_received_it(name, command):
+    lines = read_visit(name)
+
+    assert PROMPT_SIGN + command in lines
+    assert command.removeprefix("echo ") in lines
+@
+
+With bracketed paste off, a line left open before the prompt is still
+misread (\cref{run-terminal-rows} says why); the test records the
+limit, and fails as soon as it is lifted.
+
+<<test functions>>=
+@pytest.mark.xfail(strict=True, reason="no mark tells where the prompt is")
+@pytest.mark.parametrize(
+    "name", ["open-line-no-paste-80", "open-line-no-paste-40"]
+)
+def test_an_open_line_without_bracketed_paste_is_misread(name):
+    assert PROMPT_SIGN + TYPED in read_visit(name)
+@
+
+What a program writes is read as before: a progress line that writes
+itself over with a space and a return, a line of output that fills the
+width exactly, and a tab.
+
+<<test functions>>=
+def test_output_at_the_margin_is_read_as_the_program_wrote_it():
+    progress = read_visit("progress-80")
+    tab = read_visit("tab-80")
+
+    assert "done" in progress
+    assert "0" * 80 in progress
+    assert progress[progress.index("0" * 80) + 1] == PROMPT_SIGN + "exit"
+    assert "a\tb" in tab
+    assert PROMPT_SIGN + TYPED in tab
+@
+
+A transcript without widths, from a host's own shell runner or from a
+host that changed it, is read as it was before widths were recorded.
+That reading is the reason for the widths: the line of the first
+recording is still misread without them.  scholar mends its
+transcripts in this way, taking out the space and the return where a
+line reached the margin, and its result is read whole.
+
+<<test functions>>=
+def test_a_transcript_without_widths_is_read_as_before():
+    transcript, window_columns = TYPED_VISITS["wrap-80"]
+    plain = ShellResult("start", "end", 0, transcript)
+    recorded = with_window_columns(plain, window_columns)
+    mended = replace(recorded, transcript=transcript.replace("  \r", " "))
+
+    assert recorded_text(plain) == transcript
+    assert PROMPT_SIGN + TYPED not in read_lines(plain)
+    assert recorded_text(mended) == mended.transcript
+    assert PROMPT_SIGN + TYPED in read_lines(mended)
+@
+
+The recordings stay true only as long as bash and readline write what
+they wrote then.  So we record three of the visits again, at 40 columns
+where every line wraps, and read them in the same way.
+
+<<test functions>>=
+LEFT_ARROW = "\x1b[D"
+BACKSPACE = "\x7f"
+
+
+@pytest.mark.parametrize(
+    "keys",
+    [
+        [TYPED + "\r"],
+        [
+            TYPED[:13] + "X" + TYPED[14:],
+            *[("key", LEFT_ARROW)] * (len(TYPED) - 14),
+            ("key", BACKSPACE),
+            TYPED[13] + "\r",
+        ],
+        [EXACT_AT[40] + "\r"],
+    ],
+    ids=["wraps", "correction", "exact"],
+)
+def test_a_command_typed_here_and_now_is_read_as_typed(tmp_path, keys):
+    transcript, window_columns = typed_visit(
+        tmp_path, keys, columns=40, prompt_name="scholar-with-an-agent"
+    )
+    result = ShellResult("start", "end", 0, transcript)
+    lines = read_lines(with_window_columns(result, window_columns))
+    typed = EXACT_AT[40] if keys[0].startswith(EXACT_AT[40]) else TYPED
+
+    assert window_columns == ((0, 40),)
+    assert PROMPT_SIGN + typed in lines
+    assert typed.removeprefix("echo ") in lines
 @
 
 
