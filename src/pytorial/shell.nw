@@ -33,6 +33,10 @@ byte-for-byte transcript capture become the central concerns.
 <<test [[shell.py]]>>=
 """Tests for shell session helpers."""
 
+import copy
+import pickle
+from dataclasses import asdict
+from dataclasses import astuple
 from dataclasses import replace
 from pathlib import Path
 
@@ -75,7 +79,6 @@ import tempfile
 from contextlib import contextmanager
 from contextlib import nullcontext
 from dataclasses import dataclass
-from dataclasses import field
 from dataclasses import replace
 from datetime import datetime
 from datetime import timezone
@@ -99,33 +102,51 @@ and hand back [[dataclasses.replace(result, transcript=...)]] with a
 transcript it has changed; the old offsets would then point at the
 wrong places, and the host may have rewritten the very moves that the
 rows follow (scholar's mend turns a move up a row into a move back
-along the line, for a reading without rows).  We
-therefore declare the field with [[init=False]]: [[replace]] does not
-copy such a field but builds the new object without it, so a changed
-transcript arrives without widths and is read as it was before widths
-were recorded.  For the same reason the field cannot be given to the
-constructor; [[with_window_columns]] attaches it to a copy.  Callers
-that build a [[ShellResult]] from the four facts, as hosts and tests
-do, are unaffected.
+along the line, for a reading without rows).  A changed transcript
+must therefore arrive without widths, and be read as it was before
+widths were recorded.
+
+So the widths are not a field of the dataclass but an attribute of
+the object, with an empty class attribute as its default.  A field
+would change what the class is to its users: two results with the same
+four facts would no longer be equal, and [[ShellResult(**asdict(r))]]
+and [[ShellResult(*astuple(r))]], which build a result again from its
+fields, would fail on a field that the constructor does not take.
+As an attribute, the widths are outside everything that the dataclass
+builds from its fields: equality, hashing, [[asdict]], [[astuple]],
+the constructor and [[replace]], which builds the new object from the
+fields and so leaves the widths out.  Copying and pickling keep them,
+since they copy the object's attributes; a result pickled by an older
+version has none, and reads the empty default.  [[with_window_columns]]
+attaches them to a copy.
 
 <<classes>>=
 @dataclass(frozen=True)
 class ShellResult:
     """Captured result of one shell session.
 
-    `window_columns` holds `(offset, columns)` pairs: from that character
-    of `transcript` on, the terminal had that many columns.  It is empty
-    when the width is unknown, and `dataclasses.replace` leaves it empty.
+    The attribute `window_columns` holds `(offset, columns)` pairs: from
+    that character of `transcript` on, the terminal had that many
+    columns, 0 if it is not known.  It is empty when the width is
+    unknown.  It is not a field: `dataclasses.replace`, `asdict` and
+    the constructor leave it out, and equality ignores it; see
+    `with_window_columns`.
     """
 
     started_at: str
     ended_at: str
     exit_status: int
     transcript: str
-    window_columns: tuple[tuple[int, int], ...] = field(
-        default=(), init=False
-    )
+
+    window_columns = ()
 @
+
+A width is a number of columns, at least one.  Anything else that a
+host passes, such as the 0 of an unsized terminal (which
+[[window_columns]] below reads as no width too), is noted as 0, no
+width, so that the reading of the transcript goes on without one from
+that offset
+(\cref{run-terminal-rows}).
 
 <<functions>>=
 def with_window_columns(
@@ -135,12 +156,30 @@ def with_window_columns(
     """Return a copy of `result` whose transcript was shown at these widths.
 
     `window_columns` is a sequence of `(offset, columns)` pairs, as in
-    `ShellResult.window_columns`.
+    `ShellResult.window_columns`; a number of columns that is not a
+    whole number of at least one is noted as 0, no width.
     """
 
     copy = replace(result)
-    object.__setattr__(copy, "window_columns", tuple(window_columns))
+    object.__setattr__(
+        copy,
+        "window_columns",
+        tuple(
+            (offset, columns if is_window_width(columns) else 0)
+            for offset, columns in window_columns
+        ),
+    )
     return copy
+
+
+def is_window_width(columns: object) -> bool:
+    """Return whether `columns` is a number of columns, at least one."""
+
+    return (
+        isinstance(columns, int)
+        and not isinstance(columns, bool)
+        and columns >= 1
+    )
 @
 
 <<classes>>=
@@ -184,6 +223,34 @@ def test_widths_describe_one_transcript_and_no_replacement():
     assert same.window_columns == ()
     with pytest.raises(TypeError):
         ShellResult("start", "end", 0, "pwd", window_columns=((0, 80),))
+
+
+def test_widths_leave_the_four_facts_as_they_were():
+    plain = ShellResult("start", "end", 0, "pwd\r\n")
+    recorded = with_window_columns(plain, [(0, 80)])
+
+    assert recorded == plain
+    assert hash(recorded) == hash(plain)
+    assert ShellResult(**asdict(recorded)) == plain
+    assert ShellResult(*astuple(recorded)).window_columns == ()
+    for kept in [
+        copy.copy(recorded),
+        copy.deepcopy(recorded),
+        pickle.loads(pickle.dumps(recorded)),
+    ]:
+        assert kept.window_columns == ((0, 80),)
+    assert pickle.loads(pickle.dumps(plain)).window_columns == ()
+
+
+def test_a_width_that_is_no_number_of_columns_is_recorded_as_none():
+    result = with_window_columns(
+        ShellResult("start", "end", 0, "pwd"),
+        [(0, 80), (1, 0), (2, -3), (3, "40"), (4, True), (5, 2.5)],
+    )
+
+    assert result.window_columns == (
+        (0, 80), (1, 0), (2, 0), (3, 0), (4, 0), (5, 0)
+    )
 
 
 def test_editor_result_stores_edited_text():
@@ -1551,13 +1618,14 @@ To see the record work we need what the unit tests above lack: a
 learner at a terminal.  A second PTY stands in for the terminal, and a
 child Python on it runs [[run_interactive_shell]] as a host would, so
 that the real relay, the real [[SIGWINCH]] from the kernel and a real
-bash are involved; the test types into the stand-in a key at a time, as
-a learner does, waiting for the echo of each key.  The helper is also
-how the recordings in \cref{run-terminal-rows} were made, and that
-chapter uses it to record them again on the machine that runs the
-tests.  The child gets a home directory of the test's own, with a
-history file there, so that nothing a learner keeps is touched
-(\cref{shell-environment} has why that matters).
+bash are involved; the test types into the stand-in a key at a time,
+as a learner does, waiting for the echo of each key.  The helper is
+also how the recordings in \cref{run-typed-visits} were made: that
+chapter keeps the keys of each, types three of them again in every run
+of the tests, and all of them when asked.  The child gets a home
+directory of the test's own, with a history file there, so that
+nothing a learner keeps is touched (\cref{shell-environment} has why
+that matters).
 
 <<test functions>>=
 LEARNER_PROGRAM = """\
@@ -1674,4 +1742,19 @@ def test_the_interactive_shell_records_the_width_and_its_changes(tmp_path):
     assert "echo before" in transcript[:resized_at]
     assert "-after" in transcript[resized_at:]
     assert "-after" not in transcript[:resized_at]
+@
+
+The offsets count characters, not bytes.  After characters that take
+several bytes each, an offset counted in bytes would point past the
+place of the resize, into what readline drew after it.
+
+<<test functions>>=
+def test_a_resize_is_noted_at_its_character(tmp_path):
+    wide = "\u65e5\u672c\u8a9e"
+    transcript, window_columns = typed_visit(
+        tmp_path, ["echo " + wide, ("resize", 40), "-after\r"], columns=60
+    )
+
+    resized_at = window_columns[1][0]
+    assert transcript[:resized_at].endswith("echo " + wide)
 @
