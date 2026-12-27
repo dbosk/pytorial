@@ -57,6 +57,7 @@ from pytorial.model import TutorialStep
 from pytorial.run import transcript_matches_patterns
 from pytorial.shell import EditorResult
 from pytorial.shell import run_scripted_shell
+from pytorial.shell import with_window_columns
 from pytorial.state import StateStore
 
 <<borrowed test fixtures>>
@@ -328,6 +329,7 @@ from pytorial.model import Tutorial
 from pytorial.model import TutorialStep
 from pytorial.run import perform_step
 from pytorial.run import recorded_text
+from pytorial.run import shown_text
 from pytorial.run import require_allow_shell
 from pytorial.run import RunResult
 from pytorial.run import TutorialRunner
@@ -4767,7 +4769,10 @@ It deliberately bypasses the persistence layer.  Saved runs and resume
 state would only get in the way: the author is changing the step itself,
 so no iteration should inherit progress from the last.  The loop reuses
 [[perform_step]], [[recorded_text]], and [[validate_step]] so the verdict
-develop reports is the verdict [[run]] would give end users.
+develop reports is the verdict [[run]] would give end users.  The last
+run that it shows the author, though, is [[shown_text]]: the transcript
+as the shell wrote it, without the marks of the terminal's width that
+[[recorded_text]] adds for the checks (\cref{run-terminal-rows}).
 
 That promise decides where the step runs.  A step of a sandboxed tutorial
 runs in a temporary directory, as it would in a reader's fresh workspace.
@@ -5339,7 +5344,7 @@ def develop_iterate(
                 workspace=scratch,
                 relative_path="step.md",
                 initial_text=compose_develop_edit_text(
-                    step, recorded=recorded, verdict=verdict,
+                    step, recorded=shown_text(result), verdict=verdict,
                 ),
                 editor_runner=editor_runner,
                 confirm=lambda prompt: typer.confirm(prompt, default=True),
@@ -5603,6 +5608,39 @@ def test_develop_command_edits_step_on_wrong_verdict(monkeypatch, tmp_path):
     assert result.exit_code == 0, result.stdout
     assert "# Inspect the workspace (revised)" in result.stdout
     assert "Run pwd, ls, and cat." in result.stdout
+
+
+def test_develop_shows_the_author_the_transcript_without_widths(
+    monkeypatch, tmp_path
+):
+    _develop_no_user_tutorials(monkeypatch, tmp_path)
+    tutorial_path = _write_develop_demo(tmp_path)
+    transcript = "$ pwd\r\n/tmp\r\n"
+    shown = []
+
+    def editor_runner(*, workspace, relative_path, initial_text=None):
+        shown.append(initial_text)
+        Path(workspace, relative_path).write_text(initial_text)
+        return EditorResult("s", "e", 0, relative_path, initial_text)
+
+    def shell_runner(*, workspace, prompt_name=None):
+        return with_window_columns(
+            ShellResult("s", "e", 0, transcript), ((0, 80), (4, 40))
+        )
+
+    result = CliRunner().invoke(
+        create_standalone_app(
+            state_root=tmp_path / "state",
+            shell_runner=shell_runner,
+            editor_runner=editor_runner,
+        ),
+        ["develop", "develop-demo", "1", "--tutorial-path", str(tutorial_path)],
+        input="n\nn\n",
+    )
+
+    assert result.exit_code == 0, result.stdout
+    assert transcript.rstrip() in shown[0]
+    assert "pytorial;columns" not in shown[0]
 
 
 def test_develop_command_rejects_partial_arguments(tmp_path):

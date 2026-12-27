@@ -78,10 +78,11 @@ The package surface is intentionally narrow and re-exported from
   `SIGWINCH` during the relay); the scripted shell stays unsized (`0 0`,
   which programs read as 80 columns) so its transcripts are reproducible.
   The interactive shell also records the columns and where in the
-  transcript they changed (`ShellResult.window_columns`, an
-  `init=False` field that `dataclasses.replace` drops, so a host's
-  changed transcript is read without them; `with_window_columns`
-  attaches them).
+  transcript they changed (`ShellResult.window_columns`, an attribute
+  and not a dataclass field, so equality, `asdict` and
+  `dataclasses.replace` leave it out and a host's changed transcript is
+  read without them; `with_window_columns` attaches them, copy and
+  pickle keep them).
   POSIX
   terminal modules are imported at use sites. `posix_terminal_available()`
   answers "can shell steps run here?" with `importlib.util.find_spec`, i.e.
@@ -96,7 +97,11 @@ The package surface is intentionally narrow and re-exported from
   as one line per newline, as always; with the widths that
   `recorded_text` puts into the text as marks, as rows with soft wraps,
   so a command typed past the margin is read as bash received it
-  (`run.nw`, "Replaying the terminal's rows"). Orchestrates one tutorial:
+  (`run.nw`, "Replaying the terminal's rows"; the alternate screen of a
+  full-screen program is still read line by line). The tests read
+  recordings of a real bash (`TYPED_VISITS`, with the keys typed);
+  `PYTORIAL_RECORD_TYPED_VISITS=file` records them all again
+  (`run.nw`, "Reading what a learner typed"). Orchestrates one tutorial:
   iterates steps, invokes the shell/editor/select/input handler for each
   `step_kind`, gates author-supplied `pre_command` / `check_command` /
   `post_command` behind `--allow-shell`, and writes transcripts via the
