@@ -209,11 +209,13 @@ is keeps the terminal's widths (`ShellResult.window_columns`), so that
 commands typed past the right margin are read as typed. The widths are
 an attribute, not a field of the dataclass: equality, `asdict`,
 `astuple` and the constructor leave them out, and copying and pickling
-keep them. A result changed with `dataclasses.replace`, or built again
-from its fields, carries no widths, since its transcript may no longer
-match them, and is read as transcripts were read before the widths
-were recorded; a host that knows the widths of the text it returns can
-attach them with `pytorial.shell.with_window_columns`.
+keep them. A `ShellResult` changed with `dataclasses.replace` or rebuilt
+from its fields loses the widths, since they may no longer match the
+transcript. A host that knows the new widths can attach them with
+`pytorial.shell.with_window_columns`. The checks ignore widths on a
+host's own result class, even if it has a `window_columns` attribute.
+Without widths, the checks read the transcript line by line and can
+misread a command that wraps at the right margin.
 
 Even with the widths, some commands are still read otherwise than bash
 received them:
@@ -229,7 +231,9 @@ received them:
 - a line that readline wrapped at an old margin after the window was
   made narrower, where the old width is not a multiple of the new one
   (not seen in the resizes tried);
-- a result without widths, as above.
+- commands typed while the terminal is still on the alternate screen
+  after a full-screen program was killed. Until the terminal returns
+  to the main screen, the checks read those commands line by line.
 
 ## Platform support
 

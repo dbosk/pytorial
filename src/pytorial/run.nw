@@ -2855,11 +2855,11 @@ column.  A wide character fills its second cell with an empty string,
 so that the text of a row is the concatenation of its cells and the
 columns stay countable.  [[joined]] records the soft wraps, one flag
 per row, and [[pending]] the wrap that the next character would make.
-While a full-screen program runs, [[main_screen]] keeps the main rows
-and their width, [[main_columns]] the width noted while the program
-runs, which applies when it leaves, and [[screens]] collects, per row
-of the main screen, the texts of the alternate screens shown before
-it.
+While a full-screen program runs, [[main_screen]] keeps the main rows,
+cursor and pending wrap.  [[main_columns]] keeps the width to use on
+return, including any change made while the program ran.  [[screens]]
+collects, per row of the main screen, the texts of the alternate
+screens shown before it.
 
 <<classes>>=
 class TerminalRows:
@@ -2891,10 +2891,17 @@ The replay reads the transcript one sequence or character at a time.
 Only an escape character can start a sequence, so the plain characters,
 which are most of a transcript, go straight to be written.  A mark of
 the width ([[mark_window_columns]] below) changes the width from where
-it stands.  The escape sequences that are not CSI keep the
-treatment they had in the line-based replay, with one addition: the
-reverse index moves up a row once a width is known.  Without a width,
-the [[\x1bM]] falls through as it always did.
+it stands.  The reverse index moves up a row once a width is known.
+Without a width, the [[\x1bM]] falls through as it always did.
+
+A terminal reset can select the ASCII character set with [[\x1b(B]].
+Neither the parenthesis nor the B belongs to the learner's answer.
+We take the intermediate bytes and the final byte together, both here
+and when placing a width mark in [[outside_escape]] below.
+
+<<constants>>=
+ESC_WITH_INTERMEDIATES_RE = re.compile(r"\x1b[ -/]+[0-~]")
+@
 
 <<terminal rows methods>>=
 def feed(self, text: str) -> TerminalRows:
@@ -2924,6 +2931,9 @@ def apply_sequence(self, text: str, index: int) -> int:
         sequence, end = parsed
         self.apply_csi(sequence)
         return end
+    escape = ESC_WITH_INTERMEDIATES_RE.match(text, index)
+    if escape is not None:
+        return escape.end()
     if index + 1 < len(text):
         consumed = self.apply_escape(text, index + 1)
         if consumed:
@@ -3201,7 +3211,6 @@ def enter_alternate_screen(self) -> None:
 
     self.main_screen = (
         self.rows, self.joined, self.row, self.cursor, self.pending,
-        self.columns,
     )
     self.main_columns = self.columns
     self.rows, self.joined = [[]], [False]
@@ -3215,10 +3224,7 @@ def leave_alternate_screen(self) -> None:
     if self.main_screen is None:
         return
     shown = self.text_of_rows({})
-    (
-        self.rows, self.joined, self.row, self.cursor, self.pending,
-        self.columns,
-    ) = self.main_screen
+    self.rows, self.joined, self.row, self.cursor, self.pending = self.main_screen
     self.main_screen = None
     self.set_columns(self.main_columns)
     if shown.strip():
@@ -3353,7 +3359,8 @@ def outside_escape(text: str, offset: int) -> int:
     return offset
 <<constants>>=
 TERMINAL_ESCAPE_RE = re.compile(
-    r"\x1b(?:\[[0-?]*[ -/]*[@-~]|[\]P][^\x07\x1b]*(?:\x07|\x1b\\)|O.|.)",
+    ESC_WITH_INTERMEDIATES_RE.pattern
+    + r"|\x1b(?:\[[0-?]*[ -/]*[@-~]|[\]P][^\x07\x1b]*(?:\x07|\x1b\\)|O.|.)",
     re.DOTALL,
 )
 @
@@ -3431,6 +3438,22 @@ def test_a_colour_change_does_not_cancel_a_pending_wrap():
     assert apply_line_editing(mark(4) + "abcd\x1b[0me\r\n") == "abcde\n"
 
 
+def test_a_terminal_reset_leaves_no_character_set_name_in_the_answer():
+    text = "tick\x1b(B\x1b[m\r\n"
+
+    assert TerminalRows(80).feed(text).text() == "tick\n"
+    assert transcript_matches_pattern(text, TextMatch(pattern="^tick$", mode="regex"))
+
+
+def test_an_escape_with_intermediates_ends_at_its_final_character():
+    for escape in ("\x1b(B", "\x1b)0", "\x1b*B", "\x1b+B", "\x1b$(B"):
+        assert apply_line_editing("a" + escape + "z") == "az"
+
+
+def test_the_first_combining_character_belongs_to_the_cell_at_the_margin():
+    assert apply_line_editing(mark(3) + "abc\u0300\rX") == "Xbc\u0300"
+
+
 def test_wide_and_combining_characters_take_their_cells():
     wide = "\u65e5"
 
@@ -3468,6 +3491,12 @@ def test_the_alternate_screen_is_read_without_rows():
     assert apply_line_editing(
         mark(10) + "\x1b[?1049hx" + mark(5) + "\x1b[?1049l" + "abcde \rfg"
     ) == "x\nabcdefg"
+
+
+def test_a_resize_on_the_alternate_screen_only_changes_the_main_width():
+    screen = "\x1b[?1049h" + mark(3) + "abcd\rX" + "\x1b[?1049l"
+
+    assert apply_line_editing(mark(6) + screen + "abcd\rY") == "Xbcd\nabcY"
 
 
 def test_the_alternate_screen_keeps_the_main_rows_and_its_cursor():
@@ -3534,6 +3563,13 @@ def test_a_mark_inside_an_escape_moves_to_its_end():
 
     assert marked == mark(80) + "ab\x1b[1P" + mark(40) + "cd"
     assert mark_window_columns("abc", ((5, 9),)) == "abc" + mark(9)
+
+
+def test_a_resize_cannot_split_a_character_set_escape():
+    marked = mark_window_columns("a\x1b(Bz", ((3, 40),))
+
+    assert marked == "a\x1b(B" + mark(40) + "z"
+    assert normalise_recorded_text(marked) == "az"
 
 
 def mark(columns):
@@ -4079,6 +4115,14 @@ out the space and the return where a line reached the margin, and its
 result is read whole.
 
 <<test functions>>=
+def test_a_hosts_own_result_does_not_supply_window_columns():
+    class HostResult:
+        transcript = "abcd\rX"
+        window_columns = ((0, 3),)
+
+    assert recorded_text(HostResult()) == "abcd\rX"
+
+
 def test_a_transcript_without_widths_is_read_as_before():
     visit = TYPED_VISITS["wrap-80"]
     plain = ShellResult("start", "end", 0, visit.transcript)
